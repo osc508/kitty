@@ -69,6 +69,11 @@ has_rows(NSDictionary *node) {
     return role_is(node, @"listbox") || role_is(node, @"tree") || role_is(node, @"table") || role_is(node, @"grid");
 }
 
+static bool
+is_dialog(NSDictionary *node) {
+    return role_is(node, @"dialog") || role_is(node, @"alertdialog");
+}
+
 static Liveness
 liveness(NSDictionary *node) {
     NSString *live = node[@"live"];
@@ -428,6 +433,44 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     });
 }
 
+// The dialogs that an element is in, innermost first
+- (NSArray<SemanticElement *> *)dialogsAround:(SemanticElement *)e {
+    NSMutableArray *ans = [NSMutableArray array];
+    for (SemanticElement *root = [self root]; e; e = e == root ? nil : elements[@(e->parent_id)]) {
+        if (is_dialog(e->node)) [ans addObject:e];
+    }
+    return ans;
+}
+
+- (NSString *)textOfNodes:(NSArray<NSNumber *> *)ids {
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSNumber *key in ids) {
+        NSString *text = elements[key] ? [self textOf:elements[key]->node] : nil;
+        if (text.length) [parts addObject:text];
+    }
+    return [parts componentsJoinedByString:@", "];
+}
+
+// Nothing says by itself that the focus is now in a dialog, only that it is on
+// one of its buttons. If the dialog has the focus itself, that says it.
+- (void)introduceDialogUnlessIn:(NSArray<SemanticElement *> *)old_dialogs {
+    SemanticElement *focus = [self focused], *dialog = [self dialogsAround:focus].firstObject;
+    if (!dialog || dialog == focus || [old_dialogs containsObject:dialog]) return;
+    // VoiceOver cuts off an announcement when it starts on the element that
+    // has the focus. One that comes once it has started waits its turn. After
+    // 300 ms it sometimes says nothing.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (trees[@(window_id)] != self || [self dialogsAround:[self focused]].firstObject != dialog) return;
+        NSDictionary *node = dialog->node;
+        NSMutableArray *parts = [NSMutableArray arrayWithObject:node[@"label"] ? node[@"label"] : [self textOfNodes:node[@"labelled_by"]]];
+        if (role_is(node, @"alertdialog")) [parts addObject:node[@"description"] ? node[@"description"] : [self textOfNodes:node[@"described_by"]]];
+        NSString *name = NSAccessibilityRoleDescription(NSAccessibilityWindowRole, NSAccessibilityDialogSubrole);
+        [parts addObject:name ? name : @"dialog"];
+        [parts removeObject:@""];
+        [self announce:[parts componentsJoinedByString:@", "] assertive:false];
+    });
+}
+
 static NSArray *
 selected_children(NSDictionary *node, NSDictionary<NSNumber *, NSDictionary *> *nodes) {
     NSMutableArray *ans = [NSMutableArray array];
@@ -446,6 +489,7 @@ same(id a, id b) {
 - (bool)update:(NSDictionary *)new_data {
     const bool is_first = data == nil;
     SemanticElement *old_focus = [self focused], *old_item = old_focus ? [self activeItemOf:old_focus->node] : nil;
+    NSArray<SemanticElement *> *old_dialogs = [self dialogsAround:old_focus];
     NSDictionary *old_live_text = [self liveText];
     NSDictionary<NSNumber *, SemanticElement *> *old_elements = [[elements copy] autorelease];
     NSMutableDictionary<NSNumber *, NSDictionary *> *old_nodes = [NSMutableDictionary dictionary], *nodes = [NSMutableDictionary dictionary];
@@ -524,6 +568,8 @@ same(id a, id b) {
     SemanticElement *focus = [self focused], *item = focus ? [self activeItemOf:focus->node] : nil;
     if (item && item != old_item && window_has_keyboard(window_id))
         NSAccessibilityPostNotification(focus, NSAccessibilitySelectedChildrenChangedNotification);
+
+    [self introduceDialogUnlessIn:old_dialogs];
 
     // What was already there when the program appeared is not news, unless it is an alert
     NSDictionary<NSNumber *, NSString *> *live_text = [self liveText];
