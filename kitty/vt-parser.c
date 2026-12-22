@@ -693,6 +693,10 @@ dispatch_osc(PS *self, uint8_t *buf, size_t limit, bool is_extended_osc) {
             START_DISPATCH
             DISPATCH_OSC(osc_context);
             END_DISPATCH
+        case 508:
+            START_DISPATCH
+            DISPATCH_OSC(semantic_tree_message);
+            END_DISPATCH
         case 7501:
             START_DISPATCH
             DISPATCH_OSC(program_status_report);

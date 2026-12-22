@@ -2444,7 +2444,42 @@ _glfwPlatformUpdateIMEState(_GLFWwindow *w, const GLFWIMEUpdateEvent *ev) {
     return YES;
 }
 
+// Programs can describe their interfaces as trees of controls, which the
+// application turns into accessibility elements inside this view
+- (id)queryAccessibility:(GLFWcocoaaccessibilityquery)query at:(NSPoint)point {
+    if (!window || !_glfw.ns.accessibility_callback) return nil;
+    return (id)_glfw.ns.accessibility_callback((GLFWwindow *)window, query, point.x, point.y);
+}
+
+- (BOOL)isTextReplacedForAccessibility {
+    return [self queryAccessibility:GLFW_ACCESSIBILITY_REPLACEMENT at:NSZeroPoint] != nil;
+}
+
+- (NSArray *)accessibilityChildren {
+    NSArray *ans = [self queryAccessibility:GLFW_ACCESSIBILITY_CHILDREN at:NSZeroPoint];
+    return ans ? ans : [super accessibilityChildren];
+}
+
+- (id)accessibilityFocusedUIElement {
+    id ans = [self queryAccessibility:GLFW_ACCESSIBILITY_FOCUSED_ELEMENT at:NSZeroPoint];
+    return ans ? ans : [super accessibilityFocusedUIElement];
+}
+
+- (id)accessibilityHitTest:(NSPoint)point {
+    id ans = [self queryAccessibility:GLFW_ACCESSIBILITY_ELEMENT_AT_POINT at:point];
+    return ans ? ans : [super accessibilityHitTest:point];
+}
+
 - (BOOL)isAccessibilitySelectorAllowed:(SEL)selector {
+    if (selector == @selector(accessibilityChildren) || selector == @selector(accessibilityFocusedUIElement) || selector == @selector(accessibilityHitTest:))
+        return YES;
+
+    if ((selector == @selector(accessibilityValue) || selector == @selector(setAccessibilityValue:) || selector == @selector(accessibilitySelectedText) ||
+         selector == @selector(accessibilitySelectedTextRange) || selector == @selector(accessibilityNumberOfCharacters) ||
+         selector == @selector(accessibilityInsertionPointLineNumber) || selector == @selector(accessibilityStringForRange:)) &&
+        [self isTextReplacedForAccessibility])
+        return NO;
+
     // Allow accessibility selectors needed for dictation and other accessibility features
     // See https://github.com/kovidgoyal/kitty/issues/3732
     if (selector == @selector(accessibilityRole) || selector == @selector(accessibilitySelectedText) || selector == @selector(accessibilitySelectedTextRange) ||
@@ -2463,7 +2498,7 @@ _glfwPlatformUpdateIMEState(_GLFWwindow *w, const GLFWIMEUpdateEvent *ev) {
 }
 
 - (NSAccessibilityRole)accessibilityRole {
-    return NSAccessibilityTextAreaRole;
+    return [self isTextReplacedForAccessibility] ? NSAccessibilityGroupRole : NSAccessibilityTextAreaRole;
 }
 
 - (NSString *)accessibilitySelectedText {
@@ -4278,6 +4313,14 @@ glfwSetCocoaURLOpenCallback(GLFWhandleurlopen callback) {
     GLFWhandleurlopen prev = _glfw.ns.url_open_callback;
     _glfw.ns.url_open_callback = callback;
     return prev;
+}
+
+GLFWAPI GLFWcocoaaccessibilityfun
+glfwSetCocoaAccessibilityCallback(GLFWcocoaaccessibilityfun callback) {
+    _GLFW_REQUIRE_INIT_OR_RETURN(nil);
+    GLFWcocoaaccessibilityfun previous = _glfw.ns.accessibility_callback;
+    _glfw.ns.accessibility_callback = callback;
+    return previous;
 }
 
 GLFWAPI GLFWcocoatogglefullscreenfun

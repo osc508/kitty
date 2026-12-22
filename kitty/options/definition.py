@@ -3459,6 +3459,20 @@ first valid match, in the order specified, is sourced.
 )
 
 opt(
+    'semantic_trees',
+    'yes',
+    option_type='to_bool',
+    long_text="""
+Allow programs to describe their interface to VoiceOver and other assistive
+technology, with the :ref:`Semantic Tree Protocol <semantic_trees>`. When
+disabled, programs are told that the protocol is not supported, and assistive
+technology reads the text on the screen instead. Currently, this has an effect
+only on macOS. Changing this option by reloading the config will only affect
+programs started afterwards.
+""",
+)
+
+opt(
     'notify_on_cmd_finish',
     'never',
     option_type='notify_on_cmd_finish',

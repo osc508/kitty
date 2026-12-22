@@ -86,6 +86,7 @@ def generate_wrappers(glfw_header: str) -> None:
     GLFWapplicationshouldhandlereopenfun glfwSetApplicationShouldHandleReopen(GLFWapplicationshouldhandlereopenfun callback)
     GLFWapplicationwillfinishlaunchingfun glfwSetApplicationWillFinishLaunching(GLFWapplicationwillfinishlaunchingfun callback)
     uint32_t glfwGetCocoaKeyEquivalent(uint32_t glfw_key, int glfw_mods, int* cocoa_mods)
+    GLFWcocoaaccessibilityfun glfwSetCocoaAccessibilityCallback(GLFWcocoaaccessibilityfun callback)
     void glfwCocoaRequestRenderFrame(GLFWwindow *w, GLFWcocoarenderframefun callback)
     GLFWcocoarenderframefun glfwCocoaSetWindowResizeCallback(GLFWwindow *w, GLFWcocoarenderframefun callback)
     void* glfwGetX11Display(void)
@@ -160,6 +161,14 @@ typedef bool (* GLFWhandleurlopen)(const char*);
 typedef void (* GLFWapplicationwillfinishlaunchingfun)(bool);
 typedef bool (* GLFWcocoatogglefullscreenfun)(GLFWwindow*);
 typedef void (* GLFWcocoarenderframefun)(GLFWwindow*);
+typedef enum {{
+    GLFW_ACCESSIBILITY_CHILDREN,
+    GLFW_ACCESSIBILITY_FOCUSED_ELEMENT,
+    GLFW_ACCESSIBILITY_ELEMENT_AT_POINT,
+    GLFW_ACCESSIBILITY_REPLACEMENT,
+}} GLFWcocoaaccessibilityquery;
+// Returns an NSArray for children, otherwise an accessibility element, or nil to use the defaults
+typedef void* (* GLFWcocoaaccessibilityfun)(GLFWwindow*, GLFWcocoaaccessibilityquery, double, double);
 typedef void (*GLFWwaylandframecallbackfunc)(unsigned long long id);
 typedef void (*GLFWDBusnotificationcreatedfun)(unsigned long long, uint32_t, void*);
 typedef void (*GLFWDBusnotificationactivatedfun)(uint32_t, int, const char*);

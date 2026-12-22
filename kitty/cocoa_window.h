@@ -8,6 +8,7 @@
 #pragma once
 
 #include "data-types.h"
+#include "glfw-wrapper.h"
 
 typedef enum {
     PREFERENCES_WINDOW,
@@ -73,6 +74,8 @@ void cocoa_report_live_notifications(const char *ident);
 void cocoa_set_dock_badge(const char *label);
 void cocoa_clear_dock_badge_if_set(void);
 bool cocoa_yield_reopen_to_other_instance(void);
+bool init_cocoa_accessibility(PyObject *module);
+void *cocoa_accessibility_query(GLFWwindow *handle, GLFWcocoaaccessibilityquery query, double x, double y);
 
 #ifdef __OBJC__
 // Objective-C exceptions must not unwind through C code, as that leaves it in

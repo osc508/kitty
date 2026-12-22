@@ -1,0 +1,1086 @@
+/*
+ * cocoa_accessibility.m
+ * Copyright (C) 2026 Kovid Goyal <kovid at kovidgoyal.net>
+ *
+ * Distributed under terms of the GPL3 license.
+ */
+
+// Presents the interfaces that programs describe using OSC 508, see
+// semantic_tree.py, to VoiceOver and other assistive technology. Trees arrive
+// from there already validated. Every kitty window that is visible and has a
+// tree contributes one child to the view of its OS window.
+// What is in a tree must never be logged.
+
+#include "state.h"
+#include "screen.h"
+#include "cocoa_window.h"
+#include <Cocoa/Cocoa.h>
+
+@class SemanticTree;
+
+typedef enum { LIVE_OFF, LIVE_POLITE, LIVE_ASSERTIVE } Liveness;
+
+// One control in the interface of a program. It stays the same object for as
+// long as the program keeps the node, so that assistive technology does not
+// lose its place.
+@interface SemanticElement : NSAccessibilityElement {
+  @public
+    SemanticTree *tree; // not retained, nil once the node is gone
+    NSDictionary *node;
+    unsigned parent_id;
+}
+- (instancetype)initWithTree:(SemanticTree *)t node:(NSDictionary *)n;
+@end
+
+@interface SemanticTree : NSObject {
+  @public
+    id_type window_id;
+    NSDictionary *data;
+    NSMutableDictionary<NSNumber *, SemanticElement *> *elements;
+}
+@end
+
+// kitty window id -> tree
+static NSMutableDictionary<NSNumber *, SemanticTree *> *trees = nil;
+// OS window id -> what was last reported about it
+static NSMutableDictionary<NSNumber *, id> *reported_focus = nil;
+static NSMutableDictionary<NSNumber *, NSArray *> *reported_roots = nil;
+static bool was_queried = false, layout_check_pending = false;
+
+// Reading nodes {{{
+static bool
+flag(NSDictionary *node, NSString *key) {
+    return [node[key] boolValue];
+}
+
+static bool
+role_is(NSDictionary *node, NSString *role) {
+    return [node[@"role"] isEqualToString:role];
+}
+
+static bool
+is_text_field(NSDictionary *node) {
+    return role_is(node, @"textbox") || role_is(node, @"searchbox") || (role_is(node, @"combobox") && node[@"value"] && !flag(node, @"readonly"));
+}
+
+static bool
+has_rows(NSDictionary *node) {
+    return role_is(node, @"listbox") || role_is(node, @"tree") || role_is(node, @"table") || role_is(node, @"grid");
+}
+
+static Liveness
+liveness(NSDictionary *node) {
+    NSString *live = node[@"live"];
+    if (live) return [live isEqualToString:@"assertive"] ? LIVE_ASSERTIVE : ([live isEqualToString:@"polite"] ? LIVE_POLITE : LIVE_OFF);
+    if (role_is(node, @"alert")) return LIVE_ASSERTIVE;
+    if (role_is(node, @"status")) return LIVE_POLITE;
+    return LIVE_OFF;
+}
+
+// The role and subrole on this platform. Those without a constant are the
+// ones that WebKit and Chromium use, which VoiceOver knows.
+static NSArray<NSString *> *
+platform_role(NSDictionary *node) {
+    static NSDictionary<NSString *, NSArray<NSString *> *> *map = nil;
+    if (!map) {
+        map = [@{
+            @"region" : @[ NSAccessibilityGroupRole, @"AXLandmarkRegion" ],
+            @"heading" : @[ @"AXHeading" ],
+            @"text" : @[ NSAccessibilityStaticTextRole ],
+            @"separator" : @[ NSAccessibilitySplitterRole ],
+            @"toolbar" : @[ NSAccessibilityToolbarRole ],
+            @"document" : @[ NSAccessibilityGroupRole, @"AXDocument" ],
+            @"log" : @[ NSAccessibilityGroupRole, @"AXApplicationLog" ],
+            @"status" : @[ NSAccessibilityGroupRole, @"AXApplicationStatus" ],
+            @"alert" : @[ NSAccessibilityGroupRole, @"AXApplicationAlert" ],
+            @"timer" : @[ NSAccessibilityGroupRole, @"AXApplicationTimer" ],
+            @"note" : @[ NSAccessibilityGroupRole, @"AXDocumentNote" ],
+            @"code" : @[ NSAccessibilityGroupRole, @"AXCodeStyleGroup" ],
+            @"image" : @[ NSAccessibilityImageRole ],
+            @"terminal" : @[ NSAccessibilityTextAreaRole ],
+            @"button" : @[ NSAccessibilityButtonRole ],
+            @"link" : @[ NSAccessibilityLinkRole ],
+            @"checkbox" : @[ NSAccessibilityCheckBoxRole ],
+            @"switch" : @[ NSAccessibilityCheckBoxRole, NSAccessibilitySwitchSubrole ],
+            @"radio" : @[ NSAccessibilityRadioButtonRole ],
+            @"radiogroup" : @[ NSAccessibilityRadioGroupRole ],
+            @"textbox" : @[ NSAccessibilityTextFieldRole ],
+            @"searchbox" : @[ NSAccessibilityTextFieldRole, NSAccessibilitySearchFieldSubrole ],
+            @"combobox" : @[ NSAccessibilityPopUpButtonRole ],
+            @"slider" : @[ NSAccessibilitySliderRole ],
+            @"spinbutton" : @[ NSAccessibilityIncrementorRole ],
+            @"progressbar" : @[ NSAccessibilityProgressIndicatorRole ],
+            @"meter" : @[ NSAccessibilityLevelIndicatorRole ],
+            @"scrollbar" : @[ NSAccessibilityScrollBarRole ],
+            @"list" : @[ NSAccessibilityListRole ],
+            @"listbox" : @[ NSAccessibilityListRole ],
+            @"option" : @[ NSAccessibilityStaticTextRole ],
+            @"menu" : @[ NSAccessibilityMenuRole ],
+            @"menubar" : @[ NSAccessibilityMenuBarRole ],
+            @"menuitem" : @[ NSAccessibilityMenuItemRole ],
+            @"menuitemcheckbox" : @[ NSAccessibilityMenuItemRole ],
+            @"menuitemradio" : @[ NSAccessibilityMenuItemRole ],
+            @"tablist" : @[ NSAccessibilityTabGroupRole ],
+            @"tab" : @[ NSAccessibilityRadioButtonRole, @"AXTabButton" ],
+            @"tree" : @[ NSAccessibilityOutlineRole ],
+            @"treeitem" : @[ NSAccessibilityRowRole, NSAccessibilityOutlineRowSubrole ],
+            @"table" : @[ NSAccessibilityTableRole ],
+            @"grid" : @[ NSAccessibilityTableRole ],
+            @"row" : @[ NSAccessibilityRowRole, NSAccessibilityTableRowSubrole ],
+            @"cell" : @[ NSAccessibilityCellRole ],
+            @"gridcell" : @[ NSAccessibilityCellRole ],
+            @"columnheader" : @[ NSAccessibilityCellRole ],
+            @"rowheader" : @[ NSAccessibilityCellRole ],
+            @"dialog" : @[ NSAccessibilityGroupRole, @"AXApplicationDialog" ],
+            @"alertdialog" : @[ NSAccessibilityGroupRole, @"AXApplicationAlertDialog" ],
+            @"tooltip" : @[ NSAccessibilityGroupRole, @"AXUserInterfaceTooltip" ],
+        } retain];
+    }
+    if (is_text_field(node)) {
+        if (flag(node, @"protected")) return @[ NSAccessibilityTextFieldRole, NSAccessibilitySecureTextFieldSubrole ];
+        if (role_is(node, @"combobox")) return @[ NSAccessibilityComboBoxRole ];
+        if (role_is(node, @"textbox") && flag(node, @"multiline")) return @[ NSAccessibilityTextAreaRole ];
+    }
+    if (role_is(node, @"button") && node[@"pressed"]) return @[ NSAccessibilityCheckBoxRole, NSAccessibilityToggleSubrole ];
+    NSArray<NSString *> *ans = map[node[@"role"]];
+    return ans ? ans : @[ NSAccessibilityGroupRole ];
+}
+
+// Whether the platform reads this from its value rather than its label
+static bool
+reads_value(NSDictionary *node) {
+    return role_is(node, @"text") || role_is(node, @"option") || liveness(node) != LIVE_OFF;
+}
+
+static NSString *
+platform_label(NSDictionary *node) {
+    return !node[@"value"] && reads_value(node) ? nil : (NSString *)node[@"label"];
+}
+
+static NSString *
+platform_text(NSDictionary *node) {
+    if (flag(node, @"protected")) return nil;
+    NSString *value = node[@"value"];
+    return value ? value : (reads_value(node) ? (NSString *)node[@"label"] : nil);
+}
+
+static id
+platform_value(NSDictionary *node) {
+    id checked = node[@"checked"];
+    if (checked) return [checked isKindOfClass:[NSString class]] ? @2 : ([checked boolValue] ? @1 : @0);
+    if (node[@"pressed"]) return flag(node, @"pressed") ? @1 : @0;
+    // Tabs are radio buttons on this platform, so being selected is their value
+    if (role_is(node, @"tab")) return flag(node, @"selected") ? @1 : @0;
+    if (role_is(node, @"heading") && node[@"level"]) return node[@"level"];
+    if (node[@"num"]) return node[@"num"];
+    NSString *text = platform_text(node);
+    return text ? text : (is_text_field(node) ? @"" : nil);
+}
+// }}}
+
+// Offsets in the text of programs count code points and the platform counts UTF-16 code units {{{
+static NSUInteger
+utf16_offset(NSUInteger scalars, NSString *text) {
+    NSUInteger i = 0, len = text.length;
+    while (scalars-- && i < len) i += CFStringIsSurrogateHighCharacter([text characterAtIndex:i]) && i + 1 < len ? 2 : 1;
+    return i;
+}
+
+static NSUInteger
+scalar_offset(NSUInteger utf16, NSString *text) {
+    NSUInteger i = 0, ans = 0, len = MIN(utf16, text.length);
+    while (i < len) {
+        i += CFStringIsSurrogateHighCharacter([text characterAtIndex:i]) && i + 1 < text.length ? 2 : 1;
+        if (i <= len) ans++;
+    }
+    return ans;
+}
+
+// The lines of the text, each with the newline that ends it
+static NSArray<NSValue *> *
+lines_in(NSString *text) {
+    NSMutableArray *ans = [NSMutableArray array];
+    NSUInteger start = 0;
+    while (true) {
+        NSRange newline = [text rangeOfString:@"\n" options:NSLiteralSearch range:NSMakeRange(start, text.length - start)];
+        if (newline.location == NSNotFound) break;
+        [ans addObject:[NSValue valueWithRange:NSMakeRange(start, NSMaxRange(newline) - start)]];
+        start = NSMaxRange(newline);
+    }
+    [ans addObject:[NSValue valueWithRange:NSMakeRange(start, text.length - start)]];
+    return ans;
+}
+
+static NSInteger
+line_at(NSUInteger offset, NSString *text) {
+    NSArray<NSValue *> *lines = lines_in(text);
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        if (offset < NSMaxRange(lines[i].rangeValue)) return i;
+    }
+    return lines.count - 1;
+}
+// }}}
+
+// Where things are {{{
+static NSWindow *
+ns_window_for(OSWindow *osw) {
+    return osw && osw->handle && glfwGetCocoaWindow ? (NSWindow *)glfwGetCocoaWindow(osw->handle) : nil;
+}
+
+static NSView *
+view_for(id_type window_id) {
+    OSWindow *osw = os_window_for_kitty_window(window_id);
+    return osw && osw->handle && glfwGetCocoaView ? (NSView *)glfwGetCocoaView(osw->handle) : nil;
+}
+
+static Window *
+active_window_in(OSWindow *osw) {
+    if (!osw || osw->active_tab >= osw->num_tabs) return NULL;
+    Tab *tab = osw->tabs + osw->active_tab;
+    return tab->active_window < tab->num_windows ? tab->windows + tab->active_window : NULL;
+}
+
+// Whether what the user types goes to the OS window
+static bool
+has_keyboard(OSWindow *osw) {
+    NSWindow *w = ns_window_for(osw);
+    return w && w.isKeyWindow && NSApp.isActive && osw->handle && w.firstResponder == (NSView *)glfwGetCocoaView(osw->handle);
+}
+
+static bool
+window_has_keyboard(id_type window_id) {
+    OSWindow *osw = os_window_for_kitty_window(window_id);
+    Window *w = active_window_in(osw);
+    return w && w->id == window_id && has_keyboard(osw);
+}
+
+// A rectangle of cells in a kitty window, in the coordinates of the view
+static NSRect
+rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, double cols, double rows) {
+    const double cw = osw->fonts_data->fcm.cell_width, ch = osw->fonts_data->fcm.cell_height;
+    const WindowGeometry *g = &w->render_data.geometry;
+    NSRect r = [view convertRectFromBacking:NSMakeRect(g->left + col * cw, g->top + row * ch, cols * cw, rows * ch)];
+    if (!view.isFlipped) r.origin.y = view.bounds.size.height - r.origin.y - r.size.height;
+    return r;
+}
+// }}}
+
+@implementation SemanticTree
+
+- (instancetype)initWithWindow:(id_type)wid {
+    if ((self = [super init])) {
+        window_id = wid;
+        elements = [[NSMutableDictionary alloc] init];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    for (SemanticElement *e in elements.objectEnumerator) e->tree = nil;
+    [elements release];
+    [data release];
+    [super dealloc];
+}
+
+- (SemanticElement *)root {
+    return elements[data[@"root"]];
+}
+
+// The node the user is at
+- (SemanticElement *)focused {
+    SemanticElement *e = elements[data[@"focus"]];
+    if (!e) return nil;
+    // A list that keeps the focus itself says which item is current. With a
+    // text field it is the field that the user is typing in.
+    if (!is_text_field(e->node) && e->node[@"active"]) {
+        SemanticElement *item = elements[e->node[@"active"]];
+        if (item) return item;
+    }
+    return e;
+}
+
+- (NSArray<SemanticElement *> *)childrenOf:(NSDictionary *)node {
+    NSMutableArray *ans = [NSMutableArray array];
+    for (NSNumber *child in node[@"children"]) {
+        SemanticElement *e = elements[child];
+        if (e && !flag(e->node, @"hidden")) [ans addObject:e];
+    }
+    return ans;
+}
+
+- (NSRect)localFrameOf:(NSDictionary *)node {
+    OSWindow *osw = os_window_for_kitty_window(window_id);
+    Window *w = window_for_window_id(window_id);
+    NSView *view = view_for(window_id);
+    if (!osw || !w || !view || !w->render_data.screen || !osw->fonts_data) return NSZeroRect;
+    Screen *screen = w->render_data.screen;
+    const NSRect all = rect_for_cells(view, w, osw, 0, 0, screen->columns, screen->lines);
+    NSArray<NSNumber *> *b = node[@"bounds"];
+    if (b) {
+        double top = screen->scrolled_by;
+        NSDictionary *region = data[@"region"];
+        if (region[@"cursor"]) top += (double)screen->cursor->y - [region[@"cursor"] doubleValue];
+        return NSIntersectionRect(rect_for_cells(view, w, osw, b[0].doubleValue, top + b[1].doubleValue, b[2].doubleValue, b[3].doubleValue), all);
+    }
+    NSRect ans = NSZeroRect;
+    for (SemanticElement *child in [self childrenOf:node]) {
+        if (child->node[@"bounds"]) ans = NSUnionRect(ans, [self localFrameOf:child->node]);
+    }
+    return NSIsEmptyRect(ans) ? all : ans;
+}
+
+// The part of the screen a node covers
+- (NSRect)frameOf:(NSDictionary *)node {
+    NSView *view = view_for(window_id);
+    if (!view.window) return NSZeroRect;
+    return [view.window convertRectToScreen:[view convertRect:[self localFrameOf:node] toView:nil]];
+}
+
+// The smallest node at a point on the screen
+- (SemanticElement *)elementAt:(NSPoint)point {
+    SemanticElement *ans = [self root];
+    if (!ans || !NSPointInRect(point, [self frameOf:ans->node])) return nil;
+    while (true) {
+        SemanticElement *next = nil;
+        for (SemanticElement *child in [self childrenOf:ans->node]) {
+            if (child->node[@"bounds"] && NSPointInRect(point, [self frameOf:child->node])) next = child;
+        }
+        if (!next) return ans;
+        ans = next;
+    }
+}
+
+- (bool)node:(NSDictionary *)node accepts:(NSString *)action {
+    if (flag(node, @"disabled")) return false;
+    const bool needs_text = [action isEqualToString:@"set_value"] || [action isEqualToString:@"set_selection"];
+    return flag(data, needs_text ? @"text_actions" : @"numeric_actions") && [node[@"actions"] containsObject:action];
+}
+
+- (bool)perform:(NSString *)action with:(NSDictionary *)args on:(NSDictionary *)node {
+    if (!global_state.boss) return false;
+    NSString *json = @"";
+    if (args) {
+        NSData *d = [NSJSONSerialization dataWithJSONObject:args options:0 error:nil];
+        if (!d) return false;
+        json = [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] autorelease];
+    }
+    RAII_PyObject(
+        ret,
+        PyObject_CallMethod(
+            global_state.boss,
+            "perform_semantic_tree_action",
+            "KIss",
+            (unsigned long long)window_id,
+            [node[@"id"] unsignedIntValue],
+            action.UTF8String,
+            json.UTF8String));
+    if (!ret) {
+        PyErr_Print();
+        return false;
+    }
+    return ret == Py_True;
+}
+
+// Updates {{{
+- (NSString *)textOf:(NSDictionary *)node {
+    NSMutableArray *parts = [NSMutableArray array];
+    if ([node[@"label"] length]) [parts addObject:node[@"label"]];
+    if ([node[@"value"] length]) [parts addObject:node[@"value"]];
+    for (SemanticElement *child in [self childrenOf:node]) {
+        NSString *text = [self textOf:child->node];
+        if (text.length) [parts addObject:text];
+    }
+    return [parts componentsJoinedByString:@", "];
+}
+
+// What each live region says
+- (NSDictionary<NSNumber *, NSString *> *)liveText {
+    NSMutableDictionary *ans = [NSMutableDictionary dictionary];
+    for (NSNumber *key in elements) {
+        NSDictionary *node = elements[key]->node;
+        if (liveness(node) != LIVE_OFF && !flag(node, @"hidden")) ans[key] = [self textOf:node];
+    }
+    return ans;
+}
+
+- (void)announce:(NSString *)text assertive:(bool)assertive {
+    // Only the window in use gets to speak
+    if (!text.length || !window_has_keyboard(window_id)) return;
+    NSAccessibilityPostNotificationWithUserInfo(view_for(window_id).window, NSAccessibilityAnnouncementRequestedNotification, @{
+        NSAccessibilityAnnouncementKey : text,
+        NSAccessibilityPriorityKey : @(assertive ? NSAccessibilityPriorityHigh : NSAccessibilityPriorityMedium),
+    });
+}
+
+static NSArray *
+selected_children(NSDictionary *node, NSDictionary<NSNumber *, NSDictionary *> *nodes) {
+    NSMutableArray *ans = [NSMutableArray array];
+    for (NSNumber *child in node[@"children"]) {
+        if (flag(nodes[child], @"selected")) [ans addObject:child];
+    }
+    return ans;
+}
+
+static bool
+same(id a, id b) {
+    return a == b || [a isEqual:b];
+}
+
+// Returns whether controls came, went or moved
+- (bool)update:(NSDictionary *)new_data {
+    const bool is_first = data == nil;
+    NSDictionary *old_live_text = [self liveText];
+    NSDictionary<NSNumber *, SemanticElement *> *old_elements = [[elements copy] autorelease];
+    NSMutableDictionary<NSNumber *, NSDictionary *> *old_nodes = [NSMutableDictionary dictionary], *nodes = [NSMutableDictionary dictionary];
+    for (NSNumber *key in elements) old_nodes[key] = elements[key]->node;
+    bool layout_changed = is_first;
+
+    [new_data retain];
+    [data release];
+    data = new_data;
+    [elements removeAllObjects];
+    for (NSDictionary *node in data[@"nodes"]) {
+        NSNumber *key = node[@"id"];
+        nodes[key] = node;
+        SemanticElement *e = old_elements[key];
+        // Programs can give an id to a different control once the old one has
+        // gone, which is a new element as far as the platform knows
+        if (e && [e->node[@"role"] isEqualToString:node[@"role"]]) {
+            [node retain];
+            [e->node release];
+            e->node = node;
+            elements[key] = e;
+        } else elements[key] = [[[SemanticElement alloc] initWithTree:self node:node] autorelease];
+    }
+    for (SemanticElement *e in elements.objectEnumerator) {
+        for (NSNumber *child in e->node[@"children"]) elements[child]->parent_id = [e->node[@"id"] unsignedIntValue];
+    }
+
+    for (NSNumber *key in old_elements) {
+        SemanticElement *e = old_elements[key];
+        if (elements[key] == e) continue;
+        NSAccessibilityPostNotification(e, NSAccessibilityUIElementDestroyedNotification);
+        e->tree = nil;
+        layout_changed = true;
+    }
+    for (NSNumber *key in elements) {
+        SemanticElement *e = elements[key];
+        NSDictionary *before = old_nodes[key], *now = e->node;
+        if (old_elements[key] != e) {
+            layout_changed = true;
+            continue;
+        }
+        if (before == now || [before isEqual:now]) {
+            // The selected state is in the children
+            if (!same(selected_children(before, old_nodes), selected_children(now, nodes)))
+                NSAccessibilityPostNotification(
+                    e, has_rows(now) ? NSAccessibilitySelectedRowsChangedNotification : NSAccessibilitySelectedChildrenChangedNotification);
+            continue;
+        }
+        if (!same(before[@"children"], now[@"children"])) layout_changed = true;
+        if (!same(platform_label(before), platform_label(now))) NSAccessibilityPostNotification(e, NSAccessibilityTitleChangedNotification);
+        if (!same(platform_value(before), platform_value(now))) NSAccessibilityPostNotification(e, NSAccessibilityValueChangedNotification);
+        if (is_text_field(now) && !same(before[@"sel"], now[@"sel"])) NSAccessibilityPostNotification(e, NSAccessibilitySelectedTextChangedNotification);
+        if (now[@"expanded"] && !same(before[@"expanded"], now[@"expanded"]) && (role_is(now, @"treeitem") || role_is(now, @"row")))
+            NSAccessibilityPostNotification(
+                e, flag(now, @"expanded") ? NSAccessibilityRowExpandedNotification : NSAccessibilityRowCollapsedNotification);
+        if (!same(selected_children(before, old_nodes), selected_children(now, nodes)))
+            NSAccessibilityPostNotification(
+                e, has_rows(now) ? NSAccessibilitySelectedRowsChangedNotification : NSAccessibilitySelectedChildrenChangedNotification);
+    }
+
+    // What was already there when the program appeared is not news, unless it is an alert
+    NSDictionary<NSNumber *, NSString *> *live_text = [self liveText];
+    for (NSNumber *key in [live_text.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        const bool assertive = liveness(elements[key]->node) == LIVE_ASSERTIVE;
+        if (is_first ? assertive : !same(old_live_text[key], live_text[key])) [self announce:live_text[key] assertive:assertive];
+    }
+    return layout_changed;
+}
+// }}}
+
+@end
+
+@implementation SemanticElement
+
+- (instancetype)initWithTree:(SemanticTree *)t node:(NSDictionary *)n {
+    if ((self = [super init])) {
+        tree = t;
+        node = [n retain];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [node release];
+    [super dealloc];
+}
+
+- (bool)accepts:(NSString *)action {
+    return tree && [tree node:node accepts:action];
+}
+
+- (BOOL)perform:(NSString *)action with:(NSDictionary *)args {
+    return [self accepts:action] && [tree perform:action with:args on:node];
+}
+
+- (NSArray<SemanticElement *> *)childElements {
+    return tree ? [tree childrenOf:node] : @[];
+}
+
+- (bool)isRoot {
+    return tree && [tree root] == self;
+}
+
+// Structure {{{
+- (BOOL)isAccessibilityElement {
+    return YES;
+}
+
+- (NSAccessibilityRole)accessibilityRole {
+    return platform_role(node)[0];
+}
+
+- (NSAccessibilitySubrole)accessibilitySubrole {
+    NSArray *r = platform_role(node);
+    return r.count > 1 ? r[1] : nil;
+}
+
+- (NSString *)accessibilityRoleDescription {
+    return NSAccessibilityRoleDescription([self accessibilityRole], [self accessibilitySubrole]);
+}
+
+- (NSArray *)accessibilityChildren {
+    return [self childElements];
+}
+
+- (NSArray *)accessibilityVisibleChildren {
+    return [self childElements];
+}
+
+- (id)accessibilityParent {
+    if (!tree) return nil;
+    return [self isRoot] ? (id)view_for(tree->window_id) : (id)tree->elements[@(parent_id)];
+}
+
+- (id)accessibilityWindow {
+    return tree ? view_for(tree->window_id).window : nil;
+}
+
+- (id)accessibilityTopLevelUIElement {
+    return [self accessibilityWindow];
+}
+
+- (NSRect)accessibilityFrame {
+    return tree ? [tree frameOf:node] : NSZeroRect;
+}
+
+- (id)accessibilityHitTest:(NSPoint)point {
+    id ans = [tree elementAt:point];
+    return ans ? ans : self;
+}
+// }}}
+
+// Contents {{{
+- (NSString *)accessibilityLabel {
+    NSString *label = platform_label(node);
+    if (![self isRoot]) return label;
+    // Says whose interface this is, so that a program cannot pass its own
+    // controls off as those of the terminal
+    NSString *name = tree->data[@"name"];
+    label = node[@"label"];
+    return !label || [label isEqualToString:name] ? name : [NSString stringWithFormat:@"%@, %@", name, label];
+}
+
+- (id)accessibilityValue {
+    return platform_value(node);
+}
+
+- (NSString *)accessibilityHelp {
+    NSString *description = node[@"description"];
+    if (!node[@"pos"] || !node[@"size"]) return description;
+    // The platform cannot count the items of a list that is only partly there
+    NSString *position = [NSString stringWithFormat:@"%@ of %@", node[@"pos"], node[@"size"]];
+    return description.length ? [NSString stringWithFormat:@"%@, %@", description, position] : position;
+}
+
+- (NSString *)accessibilityPlaceholderValue {
+    return node[@"placeholder"];
+}
+
+- (BOOL)isAccessibilityEnabled {
+    return !flag(node, @"disabled");
+}
+
+- (BOOL)isAccessibilityRequired {
+    return flag(node, @"required");
+}
+
+- (BOOL)isAccessibilityProtectedContent {
+    return flag(node, @"protected");
+}
+
+- (id)accessibilityMinValue {
+    return node[@"min"];
+}
+
+- (id)accessibilityMaxValue {
+    return node[@"max"];
+}
+
+// How a number should be read out, such as "3 of 10 files"
+- (NSString *)accessibilityValueDescription {
+    return node[@"num"] ? node[@"value"] : nil;
+}
+// }}}
+
+// State {{{
+- (BOOL)isAccessibilitySelected {
+    return flag(node, @"selected");
+}
+
+- (NSArray *)accessibilitySelectedChildren {
+    NSMutableArray *ans = [NSMutableArray array];
+    for (SemanticElement *e in [self childElements]) {
+        if (flag(e->node, @"selected")) [ans addObject:e];
+    }
+    return ans;
+}
+
+- (BOOL)isAccessibilityExpanded {
+    return flag(node, @"expanded");
+}
+
+- (void)setAccessibilityExpanded:(BOOL)expanded {
+    if (expanded != flag(node, @"expanded")) [self perform:expanded ? @"expand" : @"collapse" with:nil];
+}
+
+- (BOOL)isAccessibilityDisclosed {
+    return flag(node, @"expanded");
+}
+
+- (void)setAccessibilityDisclosed:(BOOL)disclosed {
+    [self setAccessibilityExpanded:disclosed];
+}
+
+// Programs count from one and the platform from zero
+- (NSInteger)accessibilityDisclosureLevel {
+    return MAX([node[@"level"] integerValue] - 1, 0);
+}
+
+- (BOOL)isAccessibilityFocused {
+    return tree && [tree focused] == self && window_has_keyboard(tree->window_id);
+}
+
+// VoiceOver does this as its cursor moves, which must not change anything in
+// the program or which kitty window is active
+- (void)setAccessibilityFocused:(BOOL)focused {
+    if (!focused || !tree) return;
+    NSView *view = view_for(tree->window_id);
+    if (view.window.firstResponder != view) [view.window makeFirstResponder:view];
+}
+// }}}
+
+// Lists and tables {{{
+- (NSArray<SemanticElement *> *)rowElements {
+    // Rows can be grouped and the rows of an outline include those of its branches
+    NSMutableArray *ans = [NSMutableArray array];
+    for (SemanticElement *e in [self childElements]) {
+        const bool is_branch = role_is(e->node, @"treeitem");
+        if (is_branch || role_is(e->node, @"row") || role_is(e->node, @"option")) [ans addObject:e];
+        if (is_branch || role_is(e->node, @"rowgroup") || role_is(e->node, @"group")) [ans addObjectsFromArray:[e rowElements]];
+    }
+    return ans;
+}
+
+- (NSArray *)accessibilityRows {
+    return has_rows(node) ? [self rowElements] : nil;
+}
+
+- (NSArray *)accessibilityVisibleRows {
+    return [self accessibilityRows];
+}
+
+- (NSArray *)accessibilitySelectedRows {
+    if (!has_rows(node)) return nil;
+    NSMutableArray *ans = [NSMutableArray array];
+    for (SemanticElement *e in [self rowElements]) {
+        if (flag(e->node, @"selected")) [ans addObject:e];
+    }
+    return ans;
+}
+
+- (NSInteger)accessibilityRowCount {
+    if (node[@"rows"]) return [node[@"rows"] integerValue];
+    return has_rows(node) ? (NSInteger)[self rowElements].count : 0;
+}
+
+- (NSInteger)accessibilityColumnCount {
+    return [node[@"cols"] integerValue];
+}
+
+- (NSInteger)accessibilityIndex {
+    if (node[@"row"]) return [node[@"row"] integerValue];
+    if ([node[@"pos"] integerValue] > 0) return [node[@"pos"] integerValue] - 1;
+    if (!tree || [self isRoot]) return 0;
+    NSUInteger i = [[tree->elements[@(parent_id)] childElements] indexOfObjectIdenticalTo:self];
+    return i == NSNotFound ? 0 : (NSInteger)i;
+}
+
+- (NSRange)accessibilityRowIndexRange {
+    return NSMakeRange([node[@"row"] unsignedIntegerValue], 1);
+}
+
+- (NSRange)accessibilityColumnIndexRange {
+    return NSMakeRange([node[@"col"] unsignedIntegerValue], 1);
+}
+// }}}
+
+// Text {{{
+- (NSString *)text {
+    NSString *ans = platform_text(node);
+    return ans ? ans : @"";
+}
+
+- (NSInteger)accessibilityNumberOfCharacters {
+    return [self text].length;
+}
+
+- (NSRange)accessibilityVisibleCharacterRange {
+    return NSMakeRange(0, [self text].length);
+}
+
+- (NSRange)accessibilitySelectedTextRange {
+    NSString *text = [self text];
+    NSDictionary *sel = node[@"sel"];
+    if (!sel) return NSMakeRange(text.length, 0);
+    const NSUInteger a = utf16_offset([sel[@"anchor"] unsignedIntegerValue], text), b = utf16_offset([sel[@"focus"] unsignedIntegerValue], text);
+    return NSMakeRange(MIN(a, b), MAX(a, b) - MIN(a, b));
+}
+
+- (void)setAccessibilitySelectedTextRange:(NSRange)range {
+    NSString *text = [self text];
+    [self perform:@"set_selection" with:@{@"anchor" : @(scalar_offset(range.location, text)), @"focus" : @(scalar_offset(NSMaxRange(range), text))}];
+}
+
+- (NSString *)accessibilityStringForRange:(NSRange)range {
+    NSString *text = [self text];
+    if (range.location > text.length || range.length > text.length - range.location) return nil;
+    return [text substringWithRange:range];
+}
+
+- (NSAttributedString *)accessibilityAttributedStringForRange:(NSRange)range {
+    NSString *text = [self accessibilityStringForRange:range];
+    return text ? [[[NSAttributedString alloc] initWithString:text] autorelease] : nil;
+}
+
+- (NSString *)accessibilitySelectedText {
+    return is_text_field(node) ? [self accessibilityStringForRange:[self accessibilitySelectedTextRange]] : nil;
+}
+
+- (NSInteger)accessibilityInsertionPointLineNumber {
+    return line_at([self accessibilitySelectedTextRange].location, [self text]);
+}
+
+- (NSInteger)accessibilityLineForIndex:(NSInteger)index {
+    return line_at(MAX(index, 0), [self text]);
+}
+
+- (NSRange)accessibilityRangeForLine:(NSInteger)line {
+    NSArray<NSValue *> *lines = lines_in([self text]);
+    return line >= 0 && line < (NSInteger)lines.count ? lines[line].rangeValue : NSMakeRange(NSNotFound, 0);
+}
+
+// Programs only say where the whole control is
+- (NSRect)accessibilityFrameForRange:(NSRange)range {
+    (void)range;
+    return [self accessibilityFrame];
+}
+
+- (void)setAccessibilityValue:(id)value {
+    if ([value isKindOfClass:[NSString class]]) [self perform:@"set_value" with:@{@"value" : value}];
+    else if ([value isKindOfClass:[NSNumber class]]) [self perform:@"set_value" with:@{@"num" : value}];
+}
+// }}}
+
+// Actions {{{
+- (BOOL)accessibilityPerformPress {
+    return [self perform:@"click" with:nil];
+}
+
+- (BOOL)accessibilityPerformPick {
+    return [self perform:@"click" with:nil];
+}
+
+- (BOOL)accessibilityPerformIncrement {
+    return [self perform:@"increment" with:nil];
+}
+
+- (BOOL)accessibilityPerformDecrement {
+    return [self perform:@"decrement" with:nil];
+}
+
+- (BOOL)accessibilityPerformShowMenu {
+    return [self perform:@"show_context_menu" with:nil];
+}
+
+- (BOOL)accessibilityPerformCancel {
+    return [self perform:@"dismiss" with:nil];
+}
+
+- (NSArray<NSAccessibilityCustomAction *> *)accessibilityCustomActions {
+    if (!tree || flag(node, @"disabled") || !flag(tree->data, @"numeric_actions")) return nil;
+    NSMutableArray *ans = [NSMutableArray array];
+    __block SemanticElement *me = self; // not retained, the actions are only used while the element exists
+#define add(title, expr)                                                                                                                      \
+    [ans addObject:[[[NSAccessibilityCustomAction alloc] initWithName:title handler:^BOOL { return me->tree ? (expr) : NO; }] autorelease]]
+    for (NSDictionary *action in node[@"custom_actions"]) {
+        NSNumber *action_id = action[@"id"];
+        add(action[@"label"], [me->tree perform:@"custom" with:@{@"id" : action_id} on:me->node]);
+    }
+    if ([self accepts:@"scroll_up"]) add(@"Scroll Up", [me perform:@"scroll_up" with:nil]);
+    if ([self accepts:@"scroll_down"]) add(@"Scroll Down", [me perform:@"scroll_down" with:nil]);
+#undef add
+    return ans.count ? ans : nil;
+}
+
+// Only offer what the program would act on
+- (BOOL)isAccessibilitySelectorAllowed:(SEL)s {
+#define S(x) (s == @selector(x))
+    if (S(accessibilityPerformPress)) return [self accepts:@"click"];
+    if (S(accessibilityPerformPick)) return [self accepts:@"click"] && [[self accessibilityRole] isEqualToString:NSAccessibilityMenuItemRole];
+    if (S(accessibilityPerformIncrement)) return [self accepts:@"increment"];
+    if (S(accessibilityPerformDecrement)) return [self accepts:@"decrement"];
+    if (S(accessibilityPerformShowMenu)) return [self accepts:@"show_context_menu"];
+    if (S(accessibilityPerformCancel)) return [self accepts:@"dismiss"];
+    if (S(accessibilityPerformConfirm) || S(accessibilityPerformDelete) || S(accessibilityPerformRaise) || S(accessibilityPerformShowAlternateUI) ||
+        S(accessibilityPerformShowDefaultUI) || S(setAccessibilitySelected:))
+        return NO;
+    if (S(setAccessibilityValue:)) return [self accepts:@"set_value"];
+    if (S(setAccessibilitySelectedTextRange:)) return [self accepts:@"set_selection"];
+    if (S(setAccessibilityExpanded:) || S(setAccessibilityDisclosed:)) return [self accepts:@"expand"] || [self accepts:@"collapse"];
+    if (S(isAccessibilityExpanded) || S(isAccessibilityDisclosed)) return node[@"expanded"] != nil;
+    if (S(isAccessibilitySelected)) return node[@"selected"] != nil;
+    if (S(accessibilityDisclosureLevel)) return node[@"level"] != nil;
+    if (S(accessibilityRows) || S(accessibilityVisibleRows) || S(accessibilitySelectedRows) || S(accessibilityRowCount)) return has_rows(node);
+    if (S(accessibilityColumnCount)) return node[@"cols"] != nil;
+    if (S(accessibilityRowIndexRange) || S(accessibilityColumnIndexRange)) return [[self accessibilityRole] isEqualToString:NSAccessibilityCellRole];
+    if (S(accessibilitySelectedTextRange) || S(accessibilitySelectedText) || S(accessibilityInsertionPointLineNumber) ||
+        S(accessibilityNumberOfCharacters) || S(accessibilityVisibleCharacterRange) || S(accessibilityStringForRange:) ||
+        S(accessibilityAttributedStringForRange:) || S(accessibilityLineForIndex:) || S(accessibilityRangeForLine:) || S(accessibilityFrameForRange:))
+        return is_text_field(node) && !flag(node, @"protected");
+    return [super isAccessibilitySelectorAllowed:s];
+#undef S
+}
+// }}}
+
+@end
+
+// The trees of the windows that can be seen in an OS window
+static NSArray<SemanticTree *> *
+visible_trees(OSWindow *osw) {
+    NSMutableArray *ans = [NSMutableArray array];
+    if (!trees.count || !osw || osw->active_tab >= osw->num_tabs) return ans;
+    Tab *tab = osw->tabs + osw->active_tab;
+    for (unsigned i = 0; i < tab->num_windows; i++) {
+        SemanticTree *t = tab->windows[i].visible ? trees[@(tab->windows[i].id)] : nil;
+        if (t) [ans addObject:t];
+    }
+    return ans;
+}
+
+static SemanticTree *
+active_tree(OSWindow *osw) {
+    Window *w = trees.count ? active_window_in(osw) : NULL;
+    return w ? trees[@(w->id)] : nil;
+}
+
+// Tell assistive technology when different trees are visible, or the focus is somewhere else
+static void
+report_layout(bool layout_changed, id_type changed_window_id) {
+    if (!reported_focus.count && !reported_roots.count && !trees.count) return;
+    OSWindow *changed_in = layout_changed ? os_window_for_kitty_window(changed_window_id) : NULL;
+    NSMutableSet *alive = [NSMutableSet set];
+    for (size_t i = 0; i < global_state.num_os_windows; i++) {
+        OSWindow *osw = global_state.os_windows + i;
+        if (!osw->handle) continue;
+        NSNumber *key = @(osw->id);
+        [alive addObject:key];
+        NSView *view = (NSView *)glfwGetCocoaView(osw->handle);
+        NSMutableArray *roots = [NSMutableArray array];
+        for (SemanticTree *t in visible_trees(osw)) [roots addObject:@(t->window_id)];
+        NSArray *old_roots = reported_roots[key];
+        if (osw == changed_in || (old_roots ? ![old_roots isEqualToArray:roots] : roots.count > 0))
+            NSAccessibilityPostNotification(view, NSAccessibilityLayoutChangedNotification);
+        if (roots.count) reported_roots[key] = roots;
+        else [reported_roots removeObjectForKey:key];
+
+        if (!has_keyboard(osw)) {
+            [reported_focus removeObjectForKey:key];
+            continue;
+        }
+        SemanticElement *focus = [active_tree(osw) focused];
+        if (focus != reported_focus[key]) NSAccessibilityPostNotification(focus ? (id)focus : (id)view, NSAccessibilityFocusedUIElementChangedNotification);
+        if (focus) reported_focus[key] = focus;
+        else [reported_focus removeObjectForKey:key];
+    }
+    for (NSNumber *key in reported_roots.allKeys) {
+        if (![alive containsObject:key]) [reported_roots removeObjectForKey:key];
+    }
+    for (NSNumber *key in reported_focus.allKeys) {
+        if (![alive containsObject:key]) [reported_focus removeObjectForKey:key];
+    }
+}
+
+static bool
+trees_are_wanted(void) {
+    return was_queried || [[NSWorkspace sharedWorkspace] isVoiceOverEnabled];
+}
+
+static void
+wanted_changed(void) {
+    if (!global_state.boss) return; // windows ask when they are created
+    RAII_PyObject(ret, PyObject_CallMethod(global_state.boss, "set_semantic_trees_wanted", "O", trees_are_wanted() ? Py_True : Py_False));
+    if (!ret) PyErr_Print();
+}
+
+void *
+cocoa_accessibility_query(GLFWwindow *handle, GLFWcocoaaccessibilityquery query, double x, double y) {
+    COCOA_GUARD_BEGIN;
+    if (query == GLFW_ACCESSIBILITY_CHILDREN && !was_queried) {
+        // Things other than VoiceOver can want trees too, and the only sign of
+        // it is that they ask what is in the view. Nothing says when they are done.
+        was_queried = true;
+        dispatch_async(dispatch_get_main_queue(), ^{ wanted_changed(); });
+    }
+    if (!trees.count) return nil;
+    OSWindow *osw = NULL;
+    for (size_t i = 0; i < global_state.num_os_windows; i++) {
+        if (global_state.os_windows[i].handle == handle) osw = global_state.os_windows + i;
+    }
+    if (!osw) return nil;
+    SemanticTree *active = active_tree(osw);
+    switch (query) {
+        case GLFW_ACCESSIBILITY_CHILDREN: {
+            NSMutableArray *ans = [NSMutableArray array];
+            for (SemanticTree *t in visible_trees(osw)) {
+                if ([t root]) [ans addObject:[t root]];
+            }
+            return ans.count ? ans : nil;
+        }
+        case GLFW_ACCESSIBILITY_FOCUSED_ELEMENT: return [active focused];
+        case GLFW_ACCESSIBILITY_ELEMENT_AT_POINT:
+            for (SemanticTree *t in visible_trees(osw).reverseObjectEnumerator) {
+                SemanticElement *e = [t elementAt:NSMakePoint(x, y)];
+                if (e) return e;
+            }
+            return nil;
+        case GLFW_ACCESSIBILITY_REPLACEMENT: return active && flag(active->data, @"replace") ? active : nil;
+    }
+    return nil;
+    COCOA_GUARD_END(nil);
+}
+
+@interface SemanticTreeObserver : NSObject
+@end
+
+@implementation SemanticTreeObserver
+- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    (void)path, (void)object, (void)change, (void)context;
+    dispatch_async(dispatch_get_main_queue(), ^{ wanted_changed(); });
+}
+@end
+
+static PyObject *
+cocoa_semantic_trees_wanted(PyObject *self UNUSED, PyObject *args UNUSED) {
+    COCOA_GUARD_BEGIN;
+    static SemanticTreeObserver *observer = nil;
+    if (!observer) {
+        observer = [[SemanticTreeObserver alloc] init];
+        [[NSWorkspace sharedWorkspace] addObserver:observer forKeyPath:@"voiceOverEnabled" options:0 context:NULL];
+    }
+    if (trees_are_wanted()) Py_RETURN_TRUE;
+    Py_RETURN_FALSE;
+    COCOA_PY_GUARD_END(NULL);
+}
+
+static PyObject *
+cocoa_update_semantic_tree(PyObject *self UNUSED, PyObject *args) {
+    unsigned long long window_id;
+    const char *json;
+    Py_ssize_t sz;
+    if (!PyArg_ParseTuple(args, "Ky#", &window_id, &json, &sz)) return NULL;
+    COCOA_GUARD_BEGIN;
+    @autoreleasepool {
+        NSNumber *key = @(window_id);
+        bool layout_changed = false;
+        if (sz) {
+            NSDictionary *data = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:sz] options:0 error:nil];
+            if (![data isKindOfClass:[NSDictionary class]]) {
+                PyErr_SetString(PyExc_ValueError, "Semantic tree is not valid JSON");
+                return NULL;
+            }
+            SemanticTree *tree = trees[key];
+            if (!tree) {
+                tree = [[[SemanticTree alloc] initWithWindow:window_id] autorelease];
+                trees[key] = tree;
+            }
+            layout_changed = [tree update:data];
+        } else if (trees[key]) {
+            for (SemanticElement *e in trees[key]->elements.objectEnumerator) {
+                NSAccessibilityPostNotification(e, NSAccessibilityUIElementDestroyedNotification);
+            }
+            [trees removeObjectForKey:key];
+            layout_changed = true;
+        } else Py_RETURN_NONE;
+        report_layout(layout_changed, window_id);
+    }
+    Py_RETURN_NONE;
+    COCOA_PY_GUARD_END(NULL);
+}
+
+static PyObject *
+cocoa_semantic_tree_layout_changed(PyObject *self UNUSED, PyObject *args UNUSED) {
+    COCOA_GUARD_BEGIN;
+    if (!layout_check_pending && (trees.count || reported_roots.count)) {
+        layout_check_pending = true;
+        // The state of the tabs and windows is still being changed
+        dispatch_async(dispatch_get_main_queue(), ^{
+          layout_check_pending = false;
+          report_layout(false, 0);
+        });
+    }
+    Py_RETURN_NONE;
+    COCOA_PY_GUARD_END(NULL);
+}
+
+static PyObject *
+cocoa_semantic_tree_announce(PyObject *self UNUSED, PyObject *args) {
+    unsigned long long window_id;
+    const char *text;
+    int assertive;
+    if (!PyArg_ParseTuple(args, "Ksp", &window_id, &text, &assertive)) return NULL;
+    COCOA_GUARD_BEGIN;
+    @autoreleasepool {
+        SemanticTree *t = [[[SemanticTree alloc] initWithWindow:window_id] autorelease];
+        [t announce:@(text) assertive:assertive];
+    }
+    Py_RETURN_NONE;
+    COCOA_PY_GUARD_END(NULL);
+}
+
+static PyMethodDef module_methods[] = {
+    {"cocoa_semantic_trees_wanted", cocoa_semantic_trees_wanted, METH_NOARGS, ""},
+    {"cocoa_update_semantic_tree", cocoa_update_semantic_tree, METH_VARARGS, ""},
+    {"cocoa_semantic_tree_layout_changed", cocoa_semantic_tree_layout_changed, METH_NOARGS, ""},
+    {"cocoa_semantic_tree_announce", cocoa_semantic_tree_announce, METH_VARARGS, ""},
+    {NULL, NULL, 0, NULL} /* Sentinel */
+};
+
+bool
+init_cocoa_accessibility(PyObject *module) {
+    trees = [[NSMutableDictionary alloc] init];
+    reported_focus = [[NSMutableDictionary alloc] init];
+    reported_roots = [[NSMutableDictionary alloc] init];
+    return PyModule_AddFunctions(module, module_methods) == 0;
+}

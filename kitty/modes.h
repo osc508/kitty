@@ -103,6 +103,12 @@
 // In-band resize notification mode
 #define INBAND_RESIZE_NOTIFICATION (2048 << 5)
 
+// Semantic trees (OSC 508): the session, and whether the program can receive
+// actions without and with text
+#define SEMANTIC_TREE (2508 << 5)
+#define SEMANTIC_TREE_ACTIONS (2509 << 5)
+#define SEMANTIC_TREE_TEXT_ACTIONS (2510 << 5)
+
 // Paste events mode https://rockorager.dev/misc/bracketed-paste-mime/
 #define PASTE_EVENTS (5522 << 5)
 

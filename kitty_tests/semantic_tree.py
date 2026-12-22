@@ -1,0 +1,331 @@
+#!/usr/bin/env python
+# License: GPLv3 Copyright: 2026, Kovid Goyal <kovid at kovidgoyal.net>
+
+import json
+import re
+from base64 import standard_b64decode, standard_b64encode
+
+from kitty.fast_data_types import ESC_CSI, ESC_OSC
+from kitty.semantic_tree import (
+    BAD_TREE_RETRY,
+    BAD_TREE_TRIES,
+    CAPABILITIES,
+    DEMAND,
+    DEMAND_RETRY,
+    IDLE,
+    MAX_DEPTH,
+    MAX_SEQUENCE_BYTES,
+    MODE_NUMERIC_ACTIONS,
+    MODE_SESSION,
+    MODE_TEXT_ACTIONS,
+    RESYNC,
+    SemanticTree,
+)
+
+from .base import BaseTest, Callbacks, parse_bytes
+
+
+def node(node_id, role='text', **kw):
+    return {'id': node_id, 'role': role, **kw}
+
+
+def full(*nodes, **kw):
+    return {'full': True, 'seq': 1, 'root': 1, 'focus': 1, 'name': 't', 'nodes': list(nodes), **kw}
+
+
+TREE = full(
+    node(1, 'group', label='Search', children=[2, 3]),
+    node(2, 'searchbox', value='ab', actions=['set_value', 'nonsense']),
+    node(3, 'option', label='one', actions=['click'], custom_actions=[{'id': 7, 'label': 'Stage'}]),
+    focus=3,
+)
+
+
+def body(payload, params=None):
+    if params is None:
+        params = 't=update:f=1' if payload.get('full') else 't=update'
+    if isinstance(payload, bytes):
+        data = payload
+    else:
+        # lone surrogates can only be sent escaped
+        data = json.dumps(payload, ensure_ascii='\ud800' in json.dumps(payload, ensure_ascii=False)).encode()
+    return f'{params};'.encode() + standard_b64encode(data).rstrip(b'=')
+
+
+def chunked(payload, group, size=40):
+    head, _, data = body(payload).partition(b';')
+    chunks = [data[i : i + size] for i in range(0, len(data), size)]
+    for i, c in enumerate(chunks):
+        m = ':m=1' if i < len(chunks) - 1 else ''
+        yield head + f':i={group}:n={i}{m};'.encode() + c
+
+
+class TestSemanticTree(BaseTest):
+    def session(self, wanted=True, modes=(MODE_NUMERIC_ACTIONS,)):
+        self.sent, self.osc, self.logged = [], [], []
+        s = SemanticTree(self.sent.append, self.osc.append, self.logged.append)
+        s.set_wanted(wanted, 0)
+        s.set_mode(MODE_SESSION, True, 0)
+        for m in modes:
+            s.set_mode(m, True, 0)
+        return s
+
+    def take(self):
+        ans = self.sent[:]
+        del self.sent[:]
+        return ans
+
+    def test_semantic_tree_lifecycle(self):
+        s = self.session(wanted=False)
+        self.ae(self.take(), [CAPABILITIES])
+        self.ae(CAPABILITIES, '?508;1;1;4;1024;10000;7y')
+        s.set_wanted(True, 0)
+        s.set_wanted(True, 0)
+        self.ae(self.take(), [DEMAND])
+        # a demand that is not answered is repeated with backoff
+        for now, expected in ((1.9, 0), (2, 1), (5.9, 0), (6, 1), (13.9, 0), (14, 1)):
+            self.assertFalse(s.poll(now))
+            self.ae(len(self.take()), expected, now)
+        # the first chunk of a full update postpones the retry
+        s.handle_escape_code(next(chunked(TREE, 1)), 29)
+        s.poll(30)
+        self.ae(self.take(), [])
+        s.poll(29 + DEMAND_RETRY)
+        self.ae(self.take(), [DEMAND])
+        self.assertTrue(s.handle_escape_code(body(TREE), 31.5))
+        s.poll(1000)
+        self.ae(self.take(), [])
+        s.set_wanted(False, 0)
+        self.ae(self.take(), [IDLE])
+        # action modes do not outlive the session
+        s.set_mode(MODE_TEXT_ACTIONS, True, 0)
+        s.set_mode(MODE_SESSION, True, 0)
+        self.assertIsNone(s.tree)
+        self.assertFalse(s.mode_is_set(MODE_NUMERIC_ACTIONS) or s.mode_is_set(MODE_TEXT_ACTIONS))
+        self.take()
+        s.set_mode(MODE_SESSION, False, 0)
+        s.set_mode(MODE_NUMERIC_ACTIONS, True, 0)
+        self.assertFalse(s.mode_is_set(MODE_NUMERIC_ACTIONS))
+        self.assertFalse(s.handle_escape_code(body(TREE), 0))
+        self.ae(self.take(), [])
+
+        # the program going away
+        s.set_mode(MODE_SESSION, True, 0, foreground_process_group=10)
+        self.assertFalse(s.poll(1, 10))
+        self.assertTrue(s.poll(1, 11))
+        self.assertFalse(s.enabled)
+        s.set_mode(MODE_SESSION, True, 0)
+        self.assertFalse(s.on_alternate_screen_exit())
+        s.set_mode(MODE_SESSION, True, 0, on_alternate_screen=True)
+        self.assertTrue(s.on_alternate_screen_exit())
+
+    def test_semantic_tree_updates(self):
+        s = self.session()
+        self.take()
+
+        def send(payload, ok=True, now=0.0, params=None):
+            self.ae(s.handle_escape_code(body(payload, params), now), ok, payload)
+
+        send(TREE)
+        self.ae((s.tree.focus, set(s.tree.nodes), s.tree.nodes[2]['actions']), (3, {1, 2, 3}, ['set_value']))
+        # nodes are replaced whole, and those no longer reachable are dropped
+        send({'seq': 2, 'nodes': [node(1, 'group', children=[2, 4]), node(4)]})
+        self.ae((s.tree.focus, set(s.tree.nodes)), (1, {1, 2, 4}))
+        self.assertNotIn('label', s.tree.nodes[1])
+        # removing a node that is still a child is an error, which leaves the tree as it was
+        send({'seq': 3, 'removed': [2]}, ok=False)
+        self.ae((self.take(), set(s.tree.nodes)), ([RESYNC], {1, 2, 4}))
+        # only one demand is outstanding
+        send({'seq': 3, 'nodes': [node(4)]}, ok=False)
+        self.ae(self.take(), [])
+        send(TREE)
+        send({'seq': 3}, ok=False)
+        self.ae(self.take(), [RESYNC])
+        send({'seq': 9}, params='t=update:f=1', ok=False)
+        send(TREE, params='t=update', ok=False)
+        send(TREE)
+
+        # region
+        self.assertIsNone(s.tree.region)
+        send({'seq': 2, 'region': {'rows': 5}})
+        send({'seq': 3})
+        self.ae(s.tree.region, {'rows': 5, 'cursor': 4})
+        send({'seq': 4, 'region': {'rows': 5, 'cursor': 0}})
+        self.ae(s.tree.region, {'rows': 5, 'cursor': 0})
+        send({'seq': 5, 'region': None})
+        self.assertIsNone(s.tree.region)
+        self.ae(json.loads(s.as_json())['region'], {})
+        s.handle_escape_code(b't=clear', 0)
+        self.assertIsNone(s.tree)
+        self.ae(s.as_json(), b'')
+        self.ae(self.take(), [])
+
+        # A bad full update is never answered immediately
+        bad = full(node(1, children=[2]))
+        for i in range(BAD_TREE_TRIES + 1):
+            send(bad, ok=False, now=100 * i)
+            s.poll(100 * i + BAD_TREE_RETRY - 0.1)
+            self.ae(self.take(), [])
+            s.poll(100 * i + BAD_TREE_RETRY)
+            self.ae(self.take(), [RESYNC] if i < BAD_TREE_TRIES else [])
+
+    def test_semantic_tree_validation(self):
+        def check(update, reason=''):
+            s = self.session()
+            ok = s.handle_escape_code(body(update), 0)
+            self.ae(ok, not reason, self.logged)
+            if reason:
+                self.assertIn(reason, self.logged[-1])
+            return s.tree
+
+        check(full(node(1, children=[1])), 'more than one parent')
+        check(full(node(1, children=[2, 2]), node(2)), 'more than one parent')
+        check(full(node(1), node(1)), 'twice')
+        check(full(node(0)), 'id')
+        check(full(node(True)), 'id')
+        check(full(node(1, label='a\x1bb')), 'control')
+        check(full(node(1, label='a\nb')), 'control')
+        check(full(node(1, value='a\nb')), 'control')
+        check(full(node(1, 'log', value='a\n\tb')))
+        check(full(node(1, 'textbox', multiline=True, value='a\nb')))
+        check(full(node(1, label='é' * 512)))
+        check(full(node(1, label='é' * 513)), 'too long')
+        check(full(node(1, label='\ud800')), 'Unicode')
+        check(full(node(1, num=float('nan'))), 'range')
+        check(full(node(1, label=None, checked=None)))
+        check(full(node(1), name=None), 'without name')
+        deep = [node(i, children=[i + 1]) for i in range(1, MAX_DEPTH)]
+        check(full(*deep, node(MAX_DEPTH)))
+        check(full(*deep, node(MAX_DEPTH, children=[MAX_DEPTH + 1]), node(MAX_DEPTH + 1)), 'deep')
+        # bidi controls are replaced so that offsets remain valid
+        self.ae(check(full(node(1, value='a\u202eb\u2066'))).nodes[1]['value'], 'a\u200bb\u200b')
+        # passwords
+        t = check(full(node(1, 'textbox', protected=True, value='secret', sel={'anchor': 0, 'focus': 1})))
+        self.assertFalse({'value', 'sel'} & set(t.nodes[1]))
+        # what is in trees must not be logged
+        secret = 'hunter2'
+        for u in (full(node(1, label=secret + '\x00')), full(node(1, live=secret)), full(node(secret))):
+            check(u, ' ')
+            self.assertNotIn(secret, ''.join(self.logged))
+
+    def test_semantic_tree_chunking(self):
+        s = self.session()
+        chunks = list(chunked(TREE, 1))
+        self.assertGreater(len(chunks), 3)
+        # the limit is on the time between chunks, not on the total
+        for i, c in enumerate(chunks):
+            self.ae(s.handle_escape_code(c, i * 0.9), i == len(chunks) - 1)
+
+        def discarded(*seq):
+            s = self.session()
+            self.take()
+            for now, c in seq:
+                self.assertFalse(s.handle_escape_code(c, now))
+            # An incomplete full update leaves the demand unanswered
+            self.assertTrue(s.waiting)
+            self.ae(s.bad_trees, 0)
+            return s
+
+        # the last chunk alone would do as a whole message
+        discarded((0, body(TREE, 't=update:f=1:i=1:n=2')))
+        # there is no telling which chunk one without an index is
+        discarded((0, chunks[0].replace(b':n=0', b'')), *((0, c) for c in chunks[1:]))
+        discarded(*((0, re.sub(rb':n=\d+', b'', c)) for c in chunks[:-1]))
+        s = discarded(*((0, c) for i, c in enumerate(chunks) if i != 1))
+        discarded(*((0, c) for c in chunks[1:]))
+        discarded((0, chunks[0]), *((1.1, c) for c in chunks[1:]))
+        # interrupted by another message, the tail must not be mistaken for a message
+        s = discarded((0, chunks[0]), (0, next(chunked(TREE, 2))), *((0, c) for c in chunks[1:]))
+        for i, c in enumerate(chunked(TREE, 3)):
+            s.handle_escape_code(c, 0)
+        self.assertIsNotNone(s.tree)
+        discarded((0, b't=update:f=1;!!!!'))
+        discarded((0, body(b'{nope', 't=update:f=1')))
+        discarded((0, b't=update:f=1;' + b'A' * MAX_SEQUENCE_BYTES))
+
+    def test_semantic_tree_actions_and_announcements(self):
+        s = self.session()
+        s.handle_escape_code(body(full(node(1, children=[70000]), node(70000, actions=['click', 'set_value'], custom_actions=[{'id': 7, 'label': 'x'}]))), 0)
+        self.take()
+        self.assertTrue(s.act(70000, 'click'))
+        self.assertTrue(s.act(70000, 'custom', {'id': 7}))
+        self.ae(self.take(), ['?508;4;1;4464;1y', '?508;4;1;4464;12;7y'])
+        for args in ((70000, 'expand'), (1, 'click'), (5, 'click'), (70000, 'custom', {'id': 8}), (70000, 'set_value', {'value': 'x'})):
+            self.assertFalse(s.act(*args), args)
+        s.set_mode(MODE_TEXT_ACTIONS, True, 0)
+        self.assertTrue(s.act(70000, 'set_value', {'value': 'é'}))
+        prefix, _, payload = self.osc[0].rpartition(';')
+        self.ae(prefix, '508;t=action:node=70000:do=set_value')
+        self.ae(json.loads(standard_b64decode(payload + '=' * (-len(payload) % 4))), {'value': 'é'})
+        self.ae(self.take(), [])
+
+        def announce(text, now=0.0, **kw):
+            return s.handle_escape_code(body({'text': text, **kw}, 't=announce'), now)
+
+        for i in range(6):
+            self.assertTrue(announce(str(i)))
+        self.ae([a.text for a in s.take_announcements()], ['0', '1', '2', '5'])
+        self.assertFalse(announce('x'))
+        self.assertTrue(announce('y', 1, priority='assertive'))
+        self.ae([tuple(a) for a in s.take_announcements()], [('y', True)])
+        self.assertFalse(announce('a\x07', 5))
+
+    def test_semantic_tree_in_screen(self):
+        # the path from the bytes a program writes to the session
+        test = self
+
+        class C(Callbacks):
+            def __init__(self):
+                super().__init__()
+                self.tree = SemanticTree(
+                    lambda x: self.screen.send_escape_code_to_child(ESC_CSI, x), lambda x: self.screen.send_escape_code_to_child(ESC_OSC, x)
+                )
+                self.tree.set_wanted(True, 0)
+                self.supported = False
+
+            def semantic_tree_set_mode(self, mode, on):
+                self.tree.set_mode(mode, on, 0, not self.screen.is_main_linebuf())
+
+            def semantic_tree_mode_is_set(self, mode):
+                return self.tree.mode_is_set(mode) if self.supported else None
+
+            def semantic_tree_message(self, data, hold):
+                self.tree.handle_escape_code(data, 0, hold)
+
+            def semantic_tree_release(self):
+                self.tree.release()
+
+            def on_alternate_screen_exit(self):
+                self.tree.on_alternate_screen_exit()
+
+        c = C()
+        c.screen = s = c.new_screen(5, 20)
+
+        def send(data, reply=b''):
+            c.wtcbuf = b''
+            parse_bytes(s, data)
+            test.ae(c.wtcbuf, reply)
+
+        osc = b'\x1b]508;' + body(TREE) + b'\x1b\\'
+        enabled = f'\x1b[{CAPABILITIES}\x1b[{DEMAND}'.encode()
+        send(b'\x1b[?2508$p', b'\x1b[?2508;0$y')
+        c.supported = True
+        send(osc)
+        self.assertIsNone(c.tree.tree)
+        send(b'\x1b[?2508$p\x1b[?2510$p', b'\x1b[?2508;2$y\x1b[?2510;2$y')
+        send(b'\x1b[?2508h\x1b[?2509h\x1b[?2508$p\x1b[?2509$p', enabled + b'\x1b[?2508;1$y\x1b[?2509;1$y')
+        send(osc.replace(b'\x1b\\', b'\x07'))
+        self.assertIsNotNone(c.tree.tree)
+        # nothing is printed
+        self.ae(str(s.line(0)), '')
+        # updates are in step with synchronized output
+        send(b'\x1b[?2026h\x1b]508;t=clear\x1b\\')
+        self.assertIsNotNone(c.tree.tree)
+        send(b'\x1b[?2026l')
+        self.assertIsNone(c.tree.tree)
+        # leaving the alternate screen only ends sessions that started on it
+        send(b'\x1b[?1049h\x1b[?1049l')
+        self.assertTrue(c.tree.enabled)
+        send(b'\x1b[?1049h\x1b[?2508h', enabled)
+        send(b'\x1b[?1049l')
+        self.assertFalse(c.tree.enabled)
