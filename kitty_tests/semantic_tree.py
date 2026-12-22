@@ -5,6 +5,7 @@ import json
 import re
 from base64 import standard_b64decode, standard_b64encode
 
+from kitty.constants import read_kitty_resource
 from kitty.fast_data_types import ESC_CSI, ESC_OSC
 from kitty.semantic_tree import (
     BAD_TREE_RETRY,
@@ -19,7 +20,11 @@ from kitty.semantic_tree import (
     MODE_SESSION,
     MODE_TEXT_ACTIONS,
     RESYNC,
+    Incomplete,
+    InvalidUpdate,
     SemanticTree,
+    apply_update,
+    decode_payload,
 )
 
 from .base import BaseTest, Callbacks, parse_bytes
@@ -58,6 +63,11 @@ def chunked(payload, group, size=40):
     for i, c in enumerate(chunks):
         m = ':m=1' if i < len(chunks) - 1 else ''
         yield head + f':i={group}:n={i}{m};'.encode() + c
+
+
+def load_examples(name):
+    # Copied from tests/ in https://github.com/osc508/spec, which describes the format
+    return json.loads(read_kitty_resource(f'semantic_tree_{name}.json', __name__.rpartition('.')[0]))
 
 
 class TestSemanticTree(BaseTest):
@@ -190,8 +200,8 @@ class TestSemanticTree(BaseTest):
         check(full(node(1, 'textbox', multiline=True, value='a\nb')))
         check(full(node(1, label='é' * 512)))
         check(full(node(1, label='é' * 513)), 'too long')
-        check(full(node(1, label='\ud800')), 'Unicode')
-        check(full(node(1, num=float('nan'))), 'range')
+        check(full(node(1, label='\ud800')), 'JSON')
+        check(full(node(1, num=float('nan'))), 'JSON')
         check(full(node(1, label=None, checked=None)))
         check(full(node(1), name=None), 'without name')
         deep = [node(i, children=[i + 1]) for i in range(1, MAX_DEPTH)]
@@ -204,7 +214,7 @@ class TestSemanticTree(BaseTest):
         self.assertFalse({'value', 'sel'} & set(t.nodes[1]))
         # what is in trees must not be logged
         secret = 'hunter2'
-        for u in (full(node(1, label=secret + '\x00')), full(node(1, live=secret)), full(node(secret))):
+        for u in (full(node(1, label=secret + '\x00')), full(node(1, children=secret)), full(node(secret)), full(secret)):
             check(u, ' ')
             self.assertNotIn(secret, ''.join(self.logged))
 
@@ -329,3 +339,53 @@ class TestSemanticTree(BaseTest):
         send(b'\x1b[?1049h\x1b[?2508h', enabled)
         send(b'\x1b[?1049l')
         self.assertFalse(c.tree.enabled)
+
+    def test_semantic_tree_shared_updates(self):
+        def apply(old, update):
+            return apply_update(old, decode_payload(standard_b64encode(update.encode())))
+
+        def check(expected, actual):
+            if expected is None:
+                self.assertIn(actual, (None, False, []))
+            else:
+                self.ae((type(expected) is bool, expected), (type(actual) is bool, actual))
+
+        for case in load_examples('updates'):
+            with self.subTest(case['name']):
+                before = tree = None
+                for update in case.get('before', ()):
+                    before = apply(before, update)
+                try:
+                    tree, result = apply(before, case['update']), 'applied'
+                except Incomplete:
+                    result = 'incomplete'
+                except InvalidUpdate:
+                    result = 'rejected'
+                self.ae(case['result'], result)
+                for key, expected in case.get('expect', {}).items():
+                    if key != 'nodes':
+                        check(expected, getattr(tree, key))
+                        continue
+                    for node_id, fields in expected.items():
+                        actual = tree.nodes.get(int(node_id))
+                        self.ae(fields is None, actual is None)
+                        for field, value in (fields or {}).items():
+                            check(value, actual.get(field))
+
+    def test_semantic_tree_shared_messages(self):
+        class C(Callbacks):
+            now = 0
+
+            def semantic_tree_message(self, data, hold):
+                tree.handle_escape_code(data, self.now, hold)
+
+        for case in load_examples('messages'):
+            with self.subTest(case['name']):
+                tree = self.session()
+                c = C()
+                s = c.new_screen(5, 20)
+                for write in case['writes']:
+                    c.now += write['after'] / 1000
+                    parse_bytes(s, write['bytes'].encode())
+                announced = [{'text': a.text, 'priority': 'assertive' if a.assertive else 'polite'} for a in tree.take_announcements()]
+                self.ae(case['expect'], {'seq': tree.tree.seq if tree.tree else None, 'announced': announced})

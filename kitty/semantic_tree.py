@@ -1,12 +1,13 @@
 #!/usr/bin/env python
 # License: GPLv3 Copyright: 2026, Kovid Goyal <kovid at kovidgoyal.net>
 
-# Semantic Tree Protocol (OSC 508), draft 0.3.12, see https://osc508.github.io/spec/
+# Semantic Tree Protocol (OSC 508), draft 0.3.15, see https://osc508.github.io/spec/
 #
 # Programs describe their interface as a tree of controls, that is handed to
 # the accessibility API of the platform. A tree is text that a program wrote,
 # so nothing here trusts it: all the limits are enforced and a message that
-# breaks one is discarded whole. The contents of trees are never logged.
+# breaks one is discarded whole, while a field that cannot be used is ignored.
+# The contents of trees are never logged.
 #
 # Nothing in this module reads a clock, functions that depend on time are
 # passed now, in seconds.
@@ -14,6 +15,7 @@
 import json
 import re
 from collections.abc import Callable
+from math import isfinite
 from typing import Any, NamedTuple
 
 from .fast_data_types import base64_decode, base64_encode
@@ -34,6 +36,8 @@ MAX_TEXT_BYTES = 1024
 MAX_VALUE_BYTES = 16 * 1024
 MAX_CUSTOM_ACTIONS = 16
 MAX_ID = 2**32 - 1
+MAX_SEQ = 2**53 - 1
+MAX_INT = 2**63
 MAX_HELD_BYTES = 2 * MAX_MESSAGE_BYTES
 
 CHUNK_TIMEOUT = 1.0
@@ -71,10 +75,10 @@ TEXT_ACTIONS = frozenset(('set_value', 'set_selection'))
 STRING_FIELDS = 'label', 'description', 'placeholder', 'lang'
 BOOL_FIELDS = (
     'selected', 'expanded', 'pressed', 'busy', 'disabled', 'hidden', 'required', 'invalid',
-    'protected', 'multiline', 'multiselectable', 'readonly',
+    'multiline', 'multiselectable', 'readonly',
 )  # fmt: skip
 NUMBER_FIELDS = 'num', 'min', 'max', 'step'
-COUNT_FIELDS = 'pos', 'size', 'level', 'rows', 'cols', 'row', 'col'
+COUNT_FIELDS = {'pos': 1, 'size': 0, 'level': 1, 'rows': 0, 'cols': 0, 'row': 0, 'col': 0}  # and the least they can be
 ID_LIST_FIELDS = 'labelled_by', 'described_by', 'controls'
 MULTILINE_ROLES = frozenset(('document', 'code', 'log'))
 
@@ -83,6 +87,7 @@ value_pat = re.compile(r'[A-Za-z0-9_.,+/=-]*')
 number_pat = re.compile(r'[0-9]{1,10}')
 control_chars_pat = re.compile('[\x00-\x1f\x7f-\x9f]')
 multiline_control_chars_pat = re.compile('[\x00-\x08\x0b-\x1f\x7f-\x9f]')
+surrogate_pat = re.compile(rb'\\u[dD][89a-fA-F]')
 bidi_pat = re.compile('[\u202a-\u202e\u2066-\u2069]')
 
 Node = dict[str, Any]
@@ -100,11 +105,7 @@ class InvalidUpdate(ValueError):
 def clean_text(text: Any, max_bytes: int = MAX_TEXT_BYTES, multiline: bool = False) -> str:
     if not isinstance(text, str):
         raise InvalidUpdate('text is not a string')
-    try:
-        num_bytes = len(text.encode('utf-8'))
-    except UnicodeEncodeError:  # JSON can contain escaped lone surrogates
-        raise InvalidUpdate('text is not valid Unicode') from None
-    if num_bytes > max_bytes:
+    if len(text.encode('utf-8')) > max_bytes:
         raise InvalidUpdate('text too long')
     if (multiline_control_chars_pat if multiline else control_chars_pat).search(text) is not None:
         raise InvalidUpdate('text contains control characters')
@@ -112,117 +113,129 @@ def clean_text(text: Any, max_bytes: int = MAX_TEXT_BYTES, multiline: bool = Fal
     return bidi_pat.sub('\u200b', text)
 
 
-def is_int(x: Any, minimum: int = 0, maximum: int = MAX_ID) -> bool:
-    return isinstance(x, int) and not isinstance(x, bool) and minimum <= x <= maximum
+def as_int(x: Any, minimum: int = 0, maximum: int = MAX_ID) -> int | None:
+    "None if x is not a number without a fraction, however it is written, or is out of range"
+    if isinstance(x, float) and x.is_integer():
+        x = int(x)
+    return x if isinstance(x, int) and not isinstance(x, bool) and minimum <= x <= maximum else None
+
+
+def as_float(x: Any) -> float | None:
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return None
+    try:
+        ans = float(x)
+    except OverflowError:
+        return None
+    return ans if isfinite(ans) else None  # infinity comes from something like 1e999
+
+
+def as_list(x: Any) -> list[Any]:
+    return x if isinstance(x, list) else []
+
+
+def required_list(raw: dict[str, Any], key: str) -> list[Any]:
+    "A list the tree depends on, so it cannot be ignored if it is wrong"
+    ans = raw.get(key)
+    if ans is None:
+        return []
+    if not isinstance(ans, list):
+        raise InvalidUpdate(f'{key} is not a list')
+    return ans
 
 
 def clean_id(x: Any) -> int:
-    if not is_int(x, 1):
+    ans = as_int(x, 1)
+    if ans is None:
         raise InvalidUpdate('invalid node id')
-    return int(x)
+    return ans
 
 
-def clean_id_list(x: Any, max_items: int = MAX_NODES) -> list[int]:
-    if not isinstance(x, list):
-        raise InvalidUpdate('list of ids is not a list')
-    if len(x) > max_items:
-        raise InvalidUpdate('too many ids in a list')
-    return [clean_id(i) for i in x]
-
-
-def clean_custom_actions(x: Any) -> list[dict[str, Any]]:
-    if not isinstance(x, list):
-        raise InvalidUpdate('custom_actions is not a list')
+def clean_custom_actions(x: list[Any]) -> list[dict[str, Any]]:
     if len(x) > MAX_CUSTOM_ACTIONS:
         raise InvalidUpdate('too many custom actions')
     ans = []
     for a in x:
-        if not isinstance(a, dict) or not is_int(a.get('id'), 1, 65535):
-            raise InvalidUpdate('invalid custom action')
-        ans.append({'id': a['id'], 'label': clean_text(a.get('label'))})
+        if isinstance(a, dict) and (action_id := as_int(a.get('id'), 1, 65535)) is not None and isinstance(a.get('label'), str):
+            ans.append({'id': action_id, 'label': clean_text(a['label'])})
     return ans
 
 
+def clean_bounds(x: Any) -> list[int] | None:
+    if not isinstance(x, list) or len(x) != 4:
+        return None
+    ans = [n for v, least in zip(x, (-65535, -65535, 0, 0)) if (n := as_int(v, least, 65535)) is not None]
+    return ans if len(ans) == 4 else None
+
+
+def clean_sel(x: Any) -> dict[str, int] | None:
+    if not isinstance(x, dict):
+        return None
+    anchor, focus = as_int(x.get('anchor')), as_int(x.get('focus'))
+    return None if anchor is None or focus is None else {'anchor': anchor, 'focus': focus}
+
+
 def clean_node(raw: Any) -> Node:
+    """
+    Fields that cannot be used are left out. Only a mistake in what the shape of the tree depends on, a broken limit or
+    a control character is an error.
+    """
     if not isinstance(raw, dict):
         raise InvalidUpdate('node is not an object')
-    # null means absent
-    raw = {k: v for k, v in raw.items() if v is not None}
     role = raw.get('role')
     if not isinstance(role, str):
-        raise InvalidUpdate('node without a role')
-    ans: Node = {'id': clean_id(raw.get('id')), 'role': clean_text(role)}
+        role = 'generic'
+    ans: Node = {'id': clean_id(raw.get('id')), 'role': clean_text(role, MAX_MESSAGE_BYTES)}
+    children = required_list(raw, 'children')
+    if len(children) > MAX_CHILDREN:
+        raise InvalidUpdate('too many children')
+    ans['children'] = [clean_id(x) for x in children]
+
+    def put(key: str, val: Any) -> None:
+        if val is not None:
+            ans[key] = val
+
     for key in STRING_FIELDS:
-        if key in raw:
+        if isinstance(raw.get(key), str):
             ans[key] = clean_text(raw[key])
     for key in BOOL_FIELDS:
-        if key in raw:
-            if not isinstance(raw[key], bool):
-                raise InvalidUpdate(f'{key} is not a boolean')
+        if isinstance(raw.get(key), bool):
             ans[key] = raw[key]
     for key in NUMBER_FIELDS:
-        if key in raw:
-            if isinstance(raw[key], bool) or not isinstance(raw[key], (int, float)):
-                raise InvalidUpdate(f'{key} is not a number')
-            try:
-                ans[key] = float(raw[key])
-            except OverflowError:
-                raise InvalidUpdate(f'{key} is out of range') from None
-            if ans[key] - ans[key] != 0:  # infinity, from something like 1e999
-                raise InvalidUpdate(f'{key} is out of range')
-    for key in COUNT_FIELDS:
-        if key in raw:
-            if not is_int(raw[key]):
-                raise InvalidUpdate(f'{key} is not a count')
-            ans[key] = raw[key]
+        put(key, as_float(raw.get(key)))
+    for key, least in COUNT_FIELDS.items():
+        put(key, as_int(raw.get(key), least))
     for key in ID_LIST_FIELDS:
         if key in raw:
-            ans[key] = clean_id_list(raw[key])
-    ans['children'] = clean_id_list(raw.get('children', []), MAX_CHILDREN)
-    actions = raw.get('actions', [])
-    if not isinstance(actions, list) or not all(isinstance(a, str) for a in actions):
-        raise InvalidUpdate('actions is not a list of names')
+            ans[key] = [i for x in as_list(raw[key]) if (i := as_int(x, 1)) is not None]
+    actions = [clean_text(a, MAX_MESSAGE_BYTES) for a in as_list(raw.get('actions')) if isinstance(a, str)]
     # actions from later versions of the protocol could never be sent
     ans['actions'] = [a for a in actions if a in NUMERIC_ACTIONS or a in TEXT_ACTIONS]
-    ans['custom_actions'] = clean_custom_actions(raw.get('custom_actions', []))
-    if 'checked' in raw:
-        if not isinstance(raw['checked'], bool) and raw['checked'] != 'mixed':
-            raise InvalidUpdate('invalid checked')
-        ans['checked'] = raw['checked']
-    if 'live' in raw:
-        if raw['live'] not in ('off', 'polite', 'assertive'):
-            raise InvalidUpdate('invalid live')
-        ans['live'] = raw['live']
-    if 'active' in raw:
-        ans['active'] = clean_id(raw['active'])
-    if 'bounds' in raw:
-        b = raw['bounds']
-        if not isinstance(b, list) or len(b) != 4 or not all(is_int(x, -65536, 65536) for x in b):
-            raise InvalidUpdate('invalid bounds')
-        ans['bounds'] = b
-    # The value of a protected node must not be sent, drop it if the program got that wrong
-    if not ans.get('protected'):
-        if 'value' in raw:
+    ans['custom_actions'] = clean_custom_actions(as_list(raw.get('custom_actions')))
+    checked, live = raw.get('checked'), raw.get('live')
+    if isinstance(checked, bool) or checked == 'mixed':
+        ans['checked'] = checked
+    if isinstance(live, str) and live in ('off', 'polite', 'assertive'):
+        ans['live'] = live
+    put('active', as_int(raw.get('active'), 1))
+    put('bounds', clean_bounds(raw.get('bounds')))
+    # Any mistake counts as true, so that it cannot expose a password
+    if raw.get('protected') is not None and raw['protected'] is not False:
+        ans['protected'] = True
+    else:
+        # these must not be sent for a protected node, they are dropped if the program got that wrong
+        if isinstance(raw.get('value'), str):
             ans['value'] = clean_text(raw['value'], MAX_VALUE_BYTES, ans.get('multiline', False) or role in MULTILINE_ROLES)
-        if 'sel' in raw:
-            s = raw['sel']
-            if not isinstance(s, dict) or not is_int(s.get('anchor')) or not is_int(s.get('focus')):
-                raise InvalidUpdate('invalid sel')
-            ans['sel'] = {'anchor': s['anchor'], 'focus': s['focus']}
+        put('sel', clean_sel(raw.get('sel')))
     return ans
 
 
 def clean_region(x: Any) -> dict[str, int] | None:
-    if x is None:
+    rows = as_int(x.get('rows'), 1, 65535) if isinstance(x, dict) else None
+    if rows is None:
         return None
-    if not isinstance(x, dict) or not is_int(x.get('rows'), 1, 65535):
-        raise InvalidUpdate('invalid region')
-    cursor = x.get('cursor')
-    if cursor is None:
-        cursor = x['rows'] - 1
-    if not is_int(cursor, 0, x['rows'] - 1):
-        raise InvalidUpdate('invalid region')
-    return {'rows': x['rows'], 'cursor': cursor}
+    cursor = as_int(x.get('cursor'), 0, rows - 1)
+    return {'rows': rows, 'cursor': rows - 1 if cursor is None else cursor}
 
 
 # }}}
@@ -242,32 +255,34 @@ class Tree(NamedTuple):
 
 def apply_update(old: Tree | None, update: dict[str, Any]) -> Tree:
     "Returns the tree after the update, old is left alone"
-    full, seq = update.get('full', False), update.get('seq')
-    if not isinstance(full, bool) or not is_int(seq, 0, 2**64):
-        raise InvalidUpdate('invalid full or seq')
+    full, seq = update.get('full') is True, as_int(update.get('seq'), 0, MAX_SEQ)
+    if seq is None:
+        raise InvalidUpdate('invalid seq')
     base = None
     if not full:
         if old is None or seq != old.seq + 1:
             raise InvalidUpdate('out of sequence')
         base = old
 
-    def get(key: str) -> Any:
-        ans = update.get(key)
-        if ans is None:
-            if base is None:
-                raise InvalidUpdate(f'full update without {key}')
-            return getattr(base, key)
-        return ans
+    def get(key: str, val: Any) -> Any:
+        if val is not None:
+            return val
+        if base is None:
+            raise InvalidUpdate(f'full update without {key}')
+        return getattr(base, key)
 
-    name, root, focus = clean_text(get('name')), clean_id(get('root')), clean_id(get('focus'))
-    presentation = update.get('presentation') or (base.presentation if base else 'replace')
+    name = clean_text(get('name', update['name'] if isinstance(update.get('name'), str) else None))
+    root = get('root', None if update.get('root') is None else clean_id(update['root']))
+    # any integer will do, as one that names no node falls back to the root
+    focus = get('focus', as_int(update.get('focus'), -MAX_INT, MAX_INT))
+    presentation = update.get('presentation')
     if presentation not in ('replace', 'supplement'):
-        raise InvalidUpdate('invalid presentation')
-    # An absent region leaves it alone, while null clears it
-    region = clean_region(update['region']) if 'region' in update else (base.region if base else None)
-    raw_nodes = update.get('nodes') or []
-    if not isinstance(raw_nodes, list):
-        raise InvalidUpdate('nodes is not a list')
+        presentation = base.presentation if base else 'replace'
+    # A region that is absent or invalid leaves it alone, while null clears it
+    region = clean_region(update.get('region'))
+    if region is None and base and update.get('region', '') is not None:
+        region = base.region
+    raw_nodes = required_list(update, 'nodes')
     if len(raw_nodes) > MAX_NODES:
         raise InvalidUpdate('too many nodes')
     sent = {}
@@ -277,7 +292,10 @@ def apply_update(old: Tree | None, update: dict[str, Any]) -> Tree:
             raise InvalidUpdate('node sent twice in one update')
         sent[node['id']] = node
     nodes = {**base.nodes, **sent} if base else sent
-    for x in clean_id_list(update.get('removed') or []):
+    for x in required_list(update, 'removed'):
+        x = as_int(x, -MAX_INT, MAX_INT)
+        if x is None:
+            raise InvalidUpdate('removed has something that is not an id')
         nodes.pop(x, None)
 
     # Accessibility APIs cannot deal with nodes that have two parents, or cycles
@@ -372,11 +390,20 @@ class Assembler:
         return params, b''.join(chunks)
 
 
+def not_json(name: str) -> None:
+    # Python accepts NaN and Infinity
+    raise ValueError(f'{name} is not JSON')
+
+
 def decode_payload(encoded: bytes) -> dict[str, Any]:
     if len(encoded) % 4 == 1:
         raise Incomplete('invalid base64')
     try:
-        ans = json.loads(base64_decode(encoded + b'=' * (-len(encoded) % 4), True).decode('utf-8'))
+        data = base64_decode(encoded + b'=' * (-len(encoded) % 4), True)
+        ans = json.loads(data.decode('utf-8'), parse_constant=not_json)
+        if surrogate_pat.search(data) is not None:
+            # fails if there is a lone surrogate, which can only be sent escaped
+            json.dumps(ans, ensure_ascii=False).encode('utf-8')
     except (ValueError, RecursionError):
         # the exception can contain parts of the payload
         raise Incomplete('payload is not base64 encoded JSON') from None
@@ -538,7 +565,7 @@ class SemanticTree:
         return self.update(m)
 
     def update(self, m: Message) -> bool:
-        full = m.payload.get('full', False) is True
+        full = m.payload.get('full') is True
         if full is not m.full:
             self.log(f'Discarded an OSC {OSC_CODE} update: f does not match full')
             return False
@@ -548,7 +575,7 @@ class SemanticTree:
         try:
             self.tree = apply_update(self.tree, m.payload)
         except InvalidUpdate as e:
-            self.log(f'Rejected an OSC {OSC_CODE} update: full={full} nodes={len(m.payload.get("nodes") or ())} reason={e}')
+            self.log(f'Rejected an OSC {OSC_CODE} update: full={full} nodes={len(as_list(m.payload.get("nodes")))} reason={e}')
             if not full:
                 if self.wanted:
                     self.demand(m.at, resync=True)
@@ -569,11 +596,8 @@ class SemanticTree:
         return True
 
     def announce(self, m: Message) -> bool:
-        priority = m.payload.get('priority', 'polite')
         try:
-            if priority not in ('polite', 'assertive'):
-                raise InvalidUpdate('invalid priority')
-            a = Announcement(clean_text(m.payload.get('text')), priority == 'assertive')
+            a = Announcement(clean_text(m.payload.get('text')), m.payload.get('priority') == 'assertive')
         except InvalidUpdate as e:
             self.log(f'Discarded an OSC {OSC_CODE} announcement: {e}')
             return False
