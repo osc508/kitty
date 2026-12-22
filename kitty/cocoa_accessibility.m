@@ -37,6 +37,7 @@ typedef enum { LIVE_OFF, LIVE_POLITE, LIVE_ASSERTIVE } Liveness;
     id_type window_id;
     NSDictionary *data;
     NSMutableDictionary<NSNumber *, SemanticElement *> *elements;
+    NSSet<NSNumber *> *shown; // the nodes that are not hidden, or inside one that is
 }
 @end
 
@@ -278,6 +279,7 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
 - (void)dealloc {
     for (SemanticElement *e in elements.objectEnumerator) e->tree = nil;
     [elements release];
+    [shown release];
     [data release];
     [super dealloc];
 }
@@ -290,9 +292,16 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
 - (SemanticElement *)focused {
     SemanticElement *e = elements[data[@"focus"]];
     if (!e) return nil;
+    if (![shown containsObject:e->node[@"id"]]) {
+        // A hidden node cannot have the focus, so it goes to the nearest one
+        // around it that is shown
+        SemanticElement *root = [self root];
+        while (e && ![shown containsObject:e->node[@"id"]]) e = e == root ? nil : elements[@(e->parent_id)];
+        return e;
+    }
     // A list that keeps the focus itself says which item is current. With a
     // text field it is the field that the user is typing in.
-    if (!is_text_field(e->node) && e->node[@"active"]) {
+    if (!is_text_field(e->node) && e->node[@"active"] && [shown containsObject:e->node[@"active"]]) {
         SemanticElement *item = elements[e->node[@"active"]];
         if (item) return item;
     }
@@ -303,8 +312,7 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
 // selected result of a search
 - (SemanticElement *)activeItemOf:(NSDictionary *)node {
     if (!is_text_field(node) || !node[@"active"]) return nil;
-    SemanticElement *item = elements[node[@"active"]];
-    return item && !flag(item->node, @"hidden") ? item : nil;
+    return [shown containsObject:node[@"active"]] ? elements[node[@"active"]] : nil;
 }
 
 - (NSArray<SemanticElement *> *)childrenOf:(NSDictionary *)node {
@@ -406,7 +414,7 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     NSMutableDictionary *ans = [NSMutableDictionary dictionary];
     for (NSNumber *key in elements) {
         NSDictionary *node = elements[key]->node;
-        if (liveness(node) != LIVE_OFF && !flag(node, @"hidden")) ans[key] = [self textOf:node];
+        if (liveness(node) != LIVE_OFF && [shown containsObject:key]) ans[key] = [self textOf:node];
     }
     return ans;
 }
@@ -464,6 +472,19 @@ same(id a, id b) {
     for (SemanticElement *e in elements.objectEnumerator) {
         for (NSNumber *child in e->node[@"children"]) elements[child]->parent_id = [e->node[@"id"] unsignedIntValue];
     }
+    NSMutableSet<NSNumber *> *now_shown = [NSMutableSet set];
+    NSMutableArray<NSNumber *> *visit = [NSMutableArray arrayWithObject:data[@"root"]];
+    while (visit.count) {
+        NSNumber *key = [[visit.lastObject retain] autorelease];
+        [visit removeLastObject];
+        NSDictionary *node = nodes[key];
+        if (!node || flag(node, @"hidden")) continue;
+        [now_shown addObject:key];
+        if (node[@"children"]) [visit addObjectsFromArray:node[@"children"]];
+    }
+    if (![now_shown isEqualToSet:shown]) layout_changed = true;
+    [shown release];
+    shown = [now_shown copy];
 
     for (NSNumber *key in old_elements) {
         SemanticElement *e = old_elements[key];
