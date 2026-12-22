@@ -38,6 +38,10 @@ typedef enum { LIVE_OFF, LIVE_POLITE, LIVE_ASSERTIVE } Liveness;
     NSDictionary *data;
     NSMutableDictionary<NSNumber *, SemanticElement *> *elements;
     NSSet<NSNumber *> *shown; // the nodes that are not hidden, or inside one that is
+    // What the user was last told about the nodes they are at
+    NSDictionary<NSNumber *, NSDictionary *> *known_texts;
+    // When a new name was last said, and when the next one will be, if not zero
+    CFTimeInterval renamed_at, rename_due;
 }
 @end
 
@@ -81,6 +85,16 @@ liveness(NSDictionary *node) {
     if (role_is(node, @"alert")) return LIVE_ASSERTIVE;
     if (role_is(node, @"status")) return LIVE_POLITE;
     return LIVE_OFF;
+}
+
+// The description and position
+static NSString *
+help(NSDictionary *node) {
+    NSString *description = node[@"description"];
+    if (!node[@"pos"] || !node[@"size"]) return description;
+    // The platform cannot count the items of a list that is only partly there
+    NSString *position = [NSString stringWithFormat:@"%@ of %@", node[@"pos"], node[@"size"]];
+    return description.length ? [NSString stringWithFormat:@"%@, %@", description, position] : position;
 }
 
 // The role and subrole on this platform. Those without a constant are the
@@ -285,6 +299,7 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     for (SemanticElement *e in elements.objectEnumerator) e->tree = nil;
     [elements release];
     [shown release];
+    [known_texts release];
     [data release];
     [super dealloc];
 }
@@ -433,6 +448,14 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     });
 }
 
+// Whether changes in an element are announced anyway
+- (bool)isLive:(SemanticElement *)e {
+    for (SemanticElement *root = [self root]; e; e = e == root ? nil : elements[@(e->parent_id)]) {
+        if (liveness(e->node) != LIVE_OFF) return true;
+    }
+    return false;
+}
+
 // The dialogs that an element is in, innermost first
 - (NSArray<SemanticElement *> *)dialogsAround:(SemanticElement *)e {
     NSMutableArray *ans = [NSMutableArray array];
@@ -451,6 +474,87 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     return [parts componentsJoinedByString:@", "];
 }
 
+- (NSString *)nameOf:(NSDictionary *)node {
+    return node[@"label"] ? node[@"label"] : [self textOfNodes:node[@"labelled_by"]];
+}
+
+// What the nodes that the user is at say: the focused one, and the current
+// item of a text field
+- (NSDictionary<NSNumber *, NSDictionary *> *)textsAtUser {
+    NSMutableDictionary *ans = [NSMutableDictionary dictionary];
+    SemanticElement *focus = [self focused], *item = focus ? [self activeItemOf:focus->node] : nil;
+    for (SemanticElement *e in item ? @[ focus, item ] : (focus ? @[ focus ] : @[])) {
+        if ([self isLive:e]) continue;
+        NSDictionary *node = e->node;
+        NSMutableDictionary *text = [NSMutableDictionary dictionaryWithObjectsAndKeys:node[@"role"], @"role", [self nameOf:node], @"name", nil];
+        if (!is_text_field(node) && !flag(node, @"protected") && !node[@"num"]) text[@"value"] = node[@"value"];
+        text[@"help"] = help(node);
+        ans[node[@"id"]] = text;
+    }
+    return ans;
+}
+
+- (void)setKnownTexts:(NSDictionary *)texts {
+    [known_texts autorelease];
+    known_texts = [texts copy];
+}
+
+// Say so when a node that the user is at gets another name. It stays the same
+// element, so the platform does not read it again, and VoiceOver keeps quiet
+// about a changed title.
+- (void)announceRenames {
+    NSDictionary<NSNumber *, NSDictionary *> *texts = [self textsAtUser];
+    NSMutableDictionary *known = [NSMutableDictionary dictionary];
+    bool renamed = false, moved = true;
+    for (NSNumber *key in texts) {
+        // The platform reads a node when the user gets to it
+        NSDictionary *old = known_texts[key];
+        if (old) moved = false;
+        known[key] = [old[@"role"] isEqual:texts[key][@"role"]] ? old : texts[key];
+        if (![known[key][@"name"] isEqual:texts[key][@"name"]]) renamed = true;
+    }
+    [self setKnownTexts:known];
+    // The user went elsewhere, so what was said before is over
+    if (moved) renamed_at = 0;
+    if (!renamed) return;
+    // Names that change by themselves, such as a percentage, would never stop
+    // talking, so without a key press they have to wait longer. The least wait
+    // lets VoiceOver begin on a focused element first, as with dialogs.
+    const CFTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    const CFTimeInterval key_at = now - CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGEventKeyDown);
+    const CFTimeInterval due = MAX(now + 0.15, renamed_at > 0 ? renamed_at + (key_at > renamed_at ? 0.5 : 5) : 0);
+    // A key press can bring it forward, and then the later call does nothing
+    if (rename_due > 0 && rename_due <= due) return;
+    rename_due = due;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((due - now) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (trees[@(window_id)] == self) [self sayRenames];
+    });
+}
+
+- (void)sayRenames {
+    const CFTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    // Timers may be a little early
+    if (rename_due <= 0 || now < rename_due - 0.01) return;
+    rename_due = 0;
+    NSDictionary<NSNumber *, NSDictionary *> *texts = [self textsAtUser];
+    NSMutableDictionary *known = [NSMutableDictionary dictionaryWithDictionary:known_texts];
+    for (NSNumber *key in [texts.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        NSDictionary *old = known_texts[key], *text = texts[key];
+        if (![old[@"role"] isEqual:text[@"role"]] || [old[@"name"] isEqual:text[@"name"]]) continue;
+        known[key] = text;
+        // The name, and what else is new along with it
+        NSMutableArray *parts = [NSMutableArray arrayWithObject:text[@"name"]];
+        for (NSString *part in @[ @"value", @"help" ]) {
+            if (text[part] && ![text[part] isEqual:old[part]]) [parts addObject:text[part]];
+        }
+        [parts removeObject:@""];
+        if (!parts.count) continue;
+        [self announce:[parts componentsJoinedByString:@", "] assertive:false];
+        renamed_at = now;
+    }
+    [self setKnownTexts:known];
+}
+
 // Nothing says by itself that the focus is now in a dialog, only that it is on
 // one of its buttons. If the dialog has the focus itself, that says it.
 - (void)introduceDialogUnlessIn:(NSArray<SemanticElement *> *)old_dialogs {
@@ -462,7 +566,7 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         if (trees[@(window_id)] != self || [self dialogsAround:[self focused]].firstObject != dialog) return;
         NSDictionary *node = dialog->node;
-        NSMutableArray *parts = [NSMutableArray arrayWithObject:node[@"label"] ? node[@"label"] : [self textOfNodes:node[@"labelled_by"]]];
+        NSMutableArray *parts = [NSMutableArray arrayWithObject:[self nameOf:node]];
         if (role_is(node, @"alertdialog")) [parts addObject:node[@"description"] ? node[@"description"] : [self textOfNodes:node[@"described_by"]]];
         NSString *name = NSAccessibilityRoleDescription(NSAccessibilityWindowRole, NSAccessibilityDialogSubrole);
         [parts addObject:name ? name : @"dialog"];
@@ -570,6 +674,7 @@ same(id a, id b) {
         NSAccessibilityPostNotification(focus, NSAccessibilitySelectedChildrenChangedNotification);
 
     [self introduceDialogUnlessIn:old_dialogs];
+    [self announceRenames];
 
     // What was already there when the program appeared is not news, unless it is an alert
     NSDictionary<NSNumber *, NSString *> *live_text = [self liveText];
@@ -679,11 +784,7 @@ same(id a, id b) {
 }
 
 - (NSString *)accessibilityHelp {
-    NSString *description = node[@"description"];
-    if (!node[@"pos"] || !node[@"size"]) return description;
-    // The platform cannot count the items of a list that is only partly there
-    NSString *position = [NSString stringWithFormat:@"%@ of %@", node[@"pos"], node[@"size"]];
-    return description.length ? [NSString stringWithFormat:@"%@, %@", description, position] : position;
+    return help(node);
 }
 
 - (NSString *)accessibilityPlaceholderValue {
