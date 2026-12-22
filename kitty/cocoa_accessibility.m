@@ -60,7 +60,7 @@ role_is(NSDictionary *node, NSString *role) {
 
 static bool
 is_text_field(NSDictionary *node) {
-    return role_is(node, @"textbox") || role_is(node, @"searchbox") || (role_is(node, @"combobox") && node[@"value"] && !flag(node, @"readonly"));
+    return role_is(node, @"textbox") || role_is(node, @"searchbox") || (role_is(node, @"combobox") && (node[@"value"] || node[@"sel"]) && !flag(node, @"readonly"));
 }
 
 static bool
@@ -299,6 +299,14 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     return e;
 }
 
+// The item that is current while the user types in a text field, such as the
+// selected result of a search
+- (SemanticElement *)activeItemOf:(NSDictionary *)node {
+    if (!is_text_field(node) || !node[@"active"]) return nil;
+    SemanticElement *item = elements[node[@"active"]];
+    return item && !flag(item->node, @"hidden") ? item : nil;
+}
+
 - (NSArray<SemanticElement *> *)childrenOf:(NSDictionary *)node {
     NSMutableArray *ans = [NSMutableArray array];
     for (NSNumber *child in node[@"children"]) {
@@ -429,6 +437,7 @@ same(id a, id b) {
 // Returns whether controls came, went or moved
 - (bool)update:(NSDictionary *)new_data {
     const bool is_first = data == nil;
+    SemanticElement *old_focus = [self focused], *old_item = old_focus ? [self activeItemOf:old_focus->node] : nil;
     NSDictionary *old_live_text = [self liveText];
     NSDictionary<NSNumber *, SemanticElement *> *old_elements = [[elements copy] autorelease];
     NSMutableDictionary<NSNumber *, NSDictionary *> *old_nodes = [NSMutableDictionary dictionary], *nodes = [NSMutableDictionary dictionary];
@@ -488,6 +497,12 @@ same(id a, id b) {
             NSAccessibilityPostNotification(
                 e, has_rows(now) ? NSAccessibilitySelectedRowsChangedNotification : NSAccessibilitySelectedChildrenChangedNotification);
     }
+
+    // The focus stays in the field, where the user is typing, so this is how
+    // browsers say that another item is current
+    SemanticElement *focus = [self focused], *item = focus ? [self activeItemOf:focus->node] : nil;
+    if (item && item != old_item && window_has_keyboard(window_id))
+        NSAccessibilityPostNotification(focus, NSAccessibilitySelectedChildrenChangedNotification);
 
     // What was already there when the program appeared is not news, unless it is an alert
     NSDictionary<NSNumber *, NSString *> *live_text = [self liveText];
@@ -640,9 +655,21 @@ same(id a, id b) {
 }
 
 - (NSArray *)accessibilitySelectedChildren {
+    SemanticElement *item = [tree activeItemOf:node];
+    if (item) return @[ item ];
     NSMutableArray *ans = [NSMutableArray array];
     for (SemanticElement *e in [self childElements]) {
         if (flag(e->node, @"selected")) [ans addObject:e];
+    }
+    return ans;
+}
+
+// The list that a search field filters, for example
+- (NSArray *)accessibilityLinkedUIElements {
+    NSMutableArray *ans = [NSMutableArray array];
+    for (NSNumber *key in node[@"controls"]) {
+        SemanticElement *e = tree ? tree->elements[key] : nil;
+        if (e) [ans addObject:e];
     }
     return ans;
 }
