@@ -68,6 +68,12 @@ is_text_field(NSDictionary *node) {
     return role_is(node, @"textbox") || role_is(node, @"searchbox") || (role_is(node, @"combobox") && (node[@"value"] || node[@"sel"]) && !flag(node, @"readonly"));
 }
 
+// Programs that show a text to read or edit, rather than a field, say where the caret is in it.
+static bool
+has_caret(NSDictionary *node) {
+    return is_text_field(node) || (node[@"sel"] && (role_is(node, @"document") || role_is(node, @"code") || role_is(node, @"log")));
+}
+
 static bool
 has_rows(NSDictionary *node) {
     return role_is(node, @"listbox") || role_is(node, @"tree") || role_is(node, @"table") || role_is(node, @"grid");
@@ -161,6 +167,8 @@ platform_role(NSDictionary *node) {
         if (role_is(node, @"combobox")) return @[ NSAccessibilityComboBoxRole ];
         if (role_is(node, @"textbox") && flag(node, @"multiline")) return @[ NSAccessibilityTextAreaRole ];
     }
+    // Groups have no caret on this platform.
+    if (has_caret(node) && !is_text_field(node)) return @[ NSAccessibilityTextAreaRole ];
     if (role_is(node, @"button") && node[@"pressed"]) return @[ NSAccessibilityCheckBoxRole, NSAccessibilityToggleSubrole ];
     NSArray<NSString *> *ans = map[node[@"role"]];
     return ans ? ans : @[ NSAccessibilityGroupRole ];
@@ -658,7 +666,7 @@ same(id a, id b) {
         if (!same(before[@"children"], now[@"children"])) layout_changed = true;
         if (!same(platform_label(before), platform_label(now))) NSAccessibilityPostNotification(e, NSAccessibilityTitleChangedNotification);
         if (!same(platform_value(before), platform_value(now))) NSAccessibilityPostNotification(e, NSAccessibilityValueChangedNotification);
-        if (is_text_field(now) && !same(before[@"sel"], now[@"sel"])) NSAccessibilityPostNotification(e, NSAccessibilitySelectedTextChangedNotification);
+        if (has_caret(now) && !same(before[@"sel"], now[@"sel"])) NSAccessibilityPostNotification(e, NSAccessibilitySelectedTextChangedNotification);
         if (now[@"expanded"] && !same(before[@"expanded"], now[@"expanded"]) && (role_is(now, @"treeitem") || role_is(now, @"row")))
             NSAccessibilityPostNotification(
                 e, flag(now, @"expanded") ? NSAccessibilityRowExpandedNotification : NSAccessibilityRowCollapsedNotification);
@@ -970,7 +978,7 @@ same(id a, id b) {
 }
 
 - (NSString *)accessibilitySelectedText {
-    return is_text_field(node) ? [self accessibilityStringForRange:[self accessibilitySelectedTextRange]] : nil;
+    return has_caret(node) ? [self accessibilityStringForRange:[self accessibilitySelectedTextRange]] : nil;
 }
 
 - (NSInteger)accessibilityInsertionPointLineNumber {
@@ -1063,7 +1071,7 @@ same(id a, id b) {
     if (S(accessibilitySelectedTextRange) || S(accessibilitySelectedText) || S(accessibilityInsertionPointLineNumber) ||
         S(accessibilityNumberOfCharacters) || S(accessibilityVisibleCharacterRange) || S(accessibilityStringForRange:) ||
         S(accessibilityAttributedStringForRange:) || S(accessibilityLineForIndex:) || S(accessibilityRangeForLine:) || S(accessibilityFrameForRange:))
-        return is_text_field(node) && !flag(node, @"protected");
+        return has_caret(node) && !flag(node, @"protected");
     return [super isAccessibilitySelectorAllowed:s];
 #undef S
 }
