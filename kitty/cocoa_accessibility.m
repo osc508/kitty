@@ -689,9 +689,20 @@ same(id a, id b) {
 
     // What was already there when the program appeared is not news, unless it is an alert
     NSDictionary<NSNumber *, NSString *> *live_text = [self liveText];
+    const bool ticked = focus && focus == old_focus && !same(old_nodes[focus->node[@"id"]][@"checked"], focus->node[@"checked"]);
     for (NSNumber *key in [live_text.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         const bool assertive = liveness(elements[key]->node) == LIVE_ASSERTIVE;
-        if (is_first ? assertive : !same(old_live_text[key], live_text[key])) [self announce:live_text[key] assertive:assertive];
+        if (is_first ? !assertive : same(old_live_text[key], live_text[key])) continue;
+        NSString *text = live_text[key];
+        if (!ticked || assertive) {
+            [self announce:text assertive:assertive];
+            continue;
+        }
+        // Ticking an item often changes a count too. If the count is announced
+        // right away, VoiceOver doesn't say "checked"
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (trees[@(window_id)] == self && same([self liveText][key], text)) [self announce:text assertive:false];
+        });
     }
     return layout_changed;
 }
