@@ -170,6 +170,9 @@ platform_role(NSDictionary *node) {
     // Groups have no caret on this platform.
     if (has_caret(node) && !is_text_field(node)) return @[ NSAccessibilityTextAreaRole ];
     if (role_is(node, @"button") && node[@"pressed"]) return @[ NSAccessibilityCheckBoxRole, NSAccessibilityToggleSubrole ];
+    // A static text says its value, which cannot be both the name and whether
+    // it is checked.
+    if (role_is(node, @"option") && node[@"checked"]) return @[ NSAccessibilityCheckBoxRole ];
     NSArray<NSString *> *ans = map[node[@"role"]];
     return ans ? ans : @[ NSAccessibilityGroupRole ];
 }
@@ -177,7 +180,7 @@ platform_role(NSDictionary *node) {
 // Whether the platform reads this from its value rather than its label
 static bool
 reads_value(NSDictionary *node) {
-    return role_is(node, @"text") || role_is(node, @"option") || liveness(node) != LIVE_OFF;
+    return !node[@"checked"] && (role_is(node, @"text") || role_is(node, @"option") || liveness(node) != LIVE_OFF);
 }
 
 static NSString *
