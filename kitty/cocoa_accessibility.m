@@ -14,6 +14,7 @@
 #include "state.h"
 #include "screen.h"
 #include "cocoa_window.h"
+#include <Accessibility/Accessibility.h>
 #include <Cocoa/Cocoa.h>
 
 @class SemanticTree;
@@ -23,7 +24,7 @@ typedef enum { LIVE_OFF, LIVE_POLITE, LIVE_ASSERTIVE } Liveness;
 // One control in the interface of a program. It stays the same object for as
 // long as the program keeps the node, so that assistive technology does not
 // lose its place.
-@interface SemanticElement : NSAccessibilityElement {
+@interface SemanticElement : NSAccessibilityElement <AXCustomContentProvider> {
   @public
     SemanticTree *tree; // not retained, nil once the node is gone
     NSDictionary *node;
@@ -84,6 +85,23 @@ is_dialog(NSDictionary *node) {
     return role_is(node, @"dialog") || role_is(node, @"alertdialog");
 }
 
+// Whether users think of it as a part of the interface that they can be in, so
+// that its name helps when they get there
+static bool
+is_place(NSDictionary *node) {
+    static NSSet *roles = nil;
+    if (!roles) roles = [[NSSet alloc] initWithObjects:@"region", @"group", @"listbox", @"list", @"tree", @"table", @"grid", @"menu", @"toolbar", @"radiogroup", nil];
+    return [roles containsObject:node[@"role"]];
+}
+
+// Whether it is one of a list, which the focus goes through with the arrow keys
+static bool
+is_item(NSDictionary *node) {
+    static NSSet *roles = nil;
+    if (!roles) roles = [[NSSet alloc] initWithObjects:@"option", @"treeitem", @"row", @"menuitem", @"menuitemcheckbox", @"menuitemradio", nil];
+    return [roles containsObject:node[@"role"]];
+}
+
 static Liveness
 liveness(NSDictionary *node) {
     NSString *live = node[@"live"];
@@ -93,7 +111,7 @@ liveness(NSDictionary *node) {
     return LIVE_OFF;
 }
 
-// The description and position
+// The description and position, for announcements
 static NSString *
 help(NSDictionary *node) {
     NSString *description = node[@"description"];
@@ -185,6 +203,8 @@ reads_value(NSDictionary *node) {
 
 static NSString *
 platform_label(NSDictionary *node) {
+    if ([node[@"role"] hasPrefix:@"menuitem"] && node[@"label"] && node[@"description"])
+        return [NSString stringWithFormat:@"%@, %@", node[@"label"], node[@"description"]];
     return !node[@"value"] && reads_value(node) ? nil : (NSString *)node[@"label"];
 }
 
@@ -566,21 +586,58 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     [self setKnownTexts:known];
 }
 
-// Nothing says by itself that the focus is now in a dialog, only that it is on
-// one of its buttons. If the dialog has the focus itself, that says it.
-- (void)introduceDialogUnlessIn:(NSArray<SemanticElement *> *)old_dialogs {
-    SemanticElement *focus = [self focused], *dialog = [self dialogsAround:focus].firstObject;
-    if (!dialog || dialog == focus || [old_dialogs containsObject:dialog]) return;
+// The innermost named part of the interface that an element is in, such as a
+// panel or a list. The whole interface does not count.
+- (SemanticElement *)placeAround:(SemanticElement *)e {
+    SemanticElement *root = [self root];
+    while (e && e != root) {
+        e = elements[@(e->parent_id)];
+        if (e && e != root && is_place(e->node) && [self nameOf:e->node].length) return e;
+    }
+    return nil;
+}
+
+- (NSString *)introductionOfDialog:(NSDictionary *)node {
+    NSMutableArray *parts = [NSMutableArray arrayWithObject:[self nameOf:node]];
+    if (role_is(node, @"alertdialog")) [parts addObject:node[@"description"] ? node[@"description"] : [self textOfNodes:node[@"described_by"]]];
+    NSString *name = NSAccessibilityRoleDescription(NSAccessibilityWindowRole, NSAccessibilityDialogSubrole);
+    [parts addObject:name ? name : @"dialog"];
+    [parts removeObject:@""];
+    return [parts componentsJoinedByString:@", "];
+}
+
+// Nothing says by itself that the focus is now in a dialog or in another panel,
+// only that it is on one of its buttons or items. If the dialog has the focus
+// itself, that says it.
+- (void)introduceFrom:(SemanticElement *)old_focus hadItem:(bool)had_item dialogs:(NSArray<SemanticElement *> *)old_dialogs place:(SemanticElement *)old_place named:(NSString *)old_name {
+    SemanticElement *focus = [self focused];
+    if (!focus || is_dialog(focus->node)) return;
+    const bool moved = focus != old_focus;
+    SemanticElement *dialog = [self dialogsAround:focus].firstObject, *place = nil;
+    if (!moved || [old_dialogs containsObject:dialog]) dialog = nil;
+    if (moved && !dialog) {
+        place = [self placeAround:focus];
+        if (!place || place == old_place || [[self nameOf:place->node] isEqualToString:old_name]) place = nil;
+    }
+    // A search has its first result when it opens or soon after, and the focus
+    // is in the field. From an item, the focus goes back to the field when the
+    // user types, and then the item would talk over the echo.
+    const bool opens = !had_item && [self activeItemOf:focus->node];
+    if (!dialog && !place && !opens) return;
     // VoiceOver cuts off an announcement when it starts on the element that
     // has the focus. One that comes once it has started waits its turn. After
     // 300 ms it sometimes says nothing.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        if (trees[@(window_id)] != self || [self dialogsAround:[self focused]].firstObject != dialog) return;
-        NSDictionary *node = dialog->node;
-        NSMutableArray *parts = [NSMutableArray arrayWithObject:[self nameOf:node]];
-        if (role_is(node, @"alertdialog")) [parts addObject:node[@"description"] ? node[@"description"] : [self textOfNodes:node[@"described_by"]]];
-        NSString *name = NSAccessibilityRoleDescription(NSAccessibilityWindowRole, NSAccessibilityDialogSubrole);
-        [parts addObject:name ? name : @"dialog"];
+        if (trees[@(window_id)] != self) return;
+        SemanticElement *now = [self focused];
+        NSMutableArray *parts = [NSMutableArray array];
+        if (dialog && [self dialogsAround:now].firstObject == dialog) [parts addObject:[self introductionOfDialog:dialog->node]];
+        if (place && [self placeAround:now] == place) [parts addObject:[self nameOf:place->node]];
+        SemanticElement *item = opens && now == focus ? [self activeItemOf:focus->node] : nil;
+        if (item) {
+            [parts addObject:[self textOf:item->node]];
+            if (help(item->node)) [parts addObject:help(item->node)];
+        }
         [parts removeObject:@""];
         [self announce:[parts componentsJoinedByString:@", "] assertive:false];
     });
@@ -605,6 +662,9 @@ same(id a, id b) {
     const bool is_first = data == nil;
     SemanticElement *old_focus = [self focused], *old_item = old_focus ? [self activeItemOf:old_focus->node] : nil;
     NSArray<SemanticElement *> *old_dialogs = [self dialogsAround:old_focus];
+    SemanticElement *old_place = [self placeAround:old_focus];
+    NSString *old_place_name = old_place ? [self nameOf:old_place->node] : nil;
+    const bool had_item = old_item || (old_focus && is_item(old_focus->node));
     NSDictionary *old_live_text = [self liveText];
     NSDictionary<NSNumber *, SemanticElement *> *old_elements = [[elements copy] autorelease];
     NSMutableDictionary<NSNumber *, NSDictionary *> *old_nodes = [NSMutableDictionary dictionary], *nodes = [NSMutableDictionary dictionary];
@@ -684,7 +744,7 @@ same(id a, id b) {
     if (item && item != old_item && window_has_keyboard(window_id))
         NSAccessibilityPostNotification(focus, NSAccessibilitySelectedChildrenChangedNotification);
 
-    [self introduceDialogUnlessIn:old_dialogs];
+    [self introduceFrom:old_focus hadItem:had_item dialogs:old_dialogs place:old_place named:old_place_name];
     [self announceRenames];
 
     // What was already there when the program appeared is not news, unless it is an alert
@@ -756,6 +816,8 @@ same(id a, id b) {
 }
 
 - (NSString *)accessibilityRoleDescription {
+    // The platform only knows a window by this name, and calls this a group
+    if (is_dialog(node)) return NSAccessibilityRoleDescription(NSAccessibilityWindowRole, NSAccessibilityDialogSubrole);
     return NSAccessibilityRoleDescription([self accessibilityRole], [self accessibilitySubrole]);
 }
 
@@ -805,8 +867,43 @@ same(id a, id b) {
     return platform_value(node);
 }
 
-- (NSString *)accessibilityHelp {
-    return help(node);
+- (bool)isMenuItem {
+    return [[self accessibilityRole] isEqualToString:NSAccessibilityMenuItemRole];
+}
+
+- (NSString *)descriptionText {
+    if (node[@"description"]) return node[@"description"];
+    return tree && node[@"described_by"] ? [tree textOfNodes:node[@"described_by"]] : nil;
+}
+
+// VoiceOver reads what is important here right after the name. It reads the
+// help of an element seconds later, or never if the user goes on before that.
+// In menus it reads neither at once, so there it is in the label.
+- (NSArray<AXCustomContent *> *)accessibilityCustomContent {
+    NSString *description = [self isMenuItem] ? nil : [self descriptionText];
+    if (!description.length) return @[];
+    AXCustomContent *content = [AXCustomContent customContentWithLabel:@"" value:description];
+    content.importance = AXCustomContentImportanceHigh;
+    return @[ content ];
+}
+
+- (void)setAccessibilityCustomContent:(NSArray<AXCustomContent *> *)content {
+    (void)content;
+}
+
+// Browsers say this way which item it is of a list that is only partly there.
+// Otherwise VoiceOver counts the ones that are.
+- (NSArray *)accessibilityAttributeNames {
+    NSArray *names = [super accessibilityAttributeNames];
+    return node[@"pos"] && node[@"size"] ? [names arrayByAddingObjectsFromArray:@[ @"AXARIAPosInSet", @"AXARIASetSize" ]] : names;
+}
+
+- (id)accessibilityAttributeValue:(NSAccessibilityAttributeName)attribute {
+    if (node[@"pos"] && node[@"size"]) {
+        if ([attribute isEqualToString:@"AXARIAPosInSet"]) return node[@"pos"];
+        if ([attribute isEqualToString:@"AXARIASetSize"]) return node[@"size"];
+    }
+    return [super accessibilityAttributeValue:attribute];
 }
 
 - (NSString *)accessibilityPlaceholderValue {
@@ -916,6 +1013,44 @@ same(id a, id b) {
 
 - (NSArray *)accessibilityVisibleRows {
     return [self accessibilityRows];
+}
+
+// The row's place among the others of its tree. Programs may nest rows, or list
+// them all and say how deep each one is.
+- (NSArray<SemanticElement *> *)rowsAround:(NSUInteger *)index {
+    if (!node[@"level"] || !tree || [self isRoot]) return nil;
+    SemanticElement *e = tree->elements[@(parent_id)];
+    while (e && !has_rows(e->node)) e = [e isRoot] ? nil : tree->elements[@(e->parent_id)];
+    NSArray *rows = [e rowElements];
+    *index = rows ? [rows indexOfObjectIdenticalTo:self] : NSNotFound;
+    return *index == NSNotFound ? nil : rows;
+}
+
+static NSInteger
+level_of(NSDictionary *node) {
+    return node[@"level"] ? [node[@"level"] integerValue] : 1;
+}
+
+// Without these, VoiceOver says that an open folder has 0 items
+- (id)accessibilityDisclosedRows {
+    NSUInteger i = 0;
+    NSArray<SemanticElement *> *rows = [self rowsAround:&i];
+    if (!rows) return nil;
+    const NSInteger level = level_of(node);
+    NSMutableArray *ans = [NSMutableArray array];
+    while (++i < rows.count && level_of(rows[i]->node) > level) {
+        if (level_of(rows[i]->node) == level + 1) [ans addObject:rows[i]];
+    }
+    return ans;
+}
+
+- (id)accessibilityDisclosedByRow {
+    NSUInteger i = 0;
+    NSArray<SemanticElement *> *rows = [self rowsAround:&i];
+    while (rows && i-- > 0) {
+        if (level_of(rows[i]->node) < level_of(node)) return rows[i];
+    }
+    return nil;
 }
 
 - (NSArray *)accessibilitySelectedRows {
@@ -1078,7 +1213,7 @@ same(id a, id b) {
     if (S(setAccessibilityExpanded:) || S(setAccessibilityDisclosed:)) return [self accepts:@"expand"] || [self accepts:@"collapse"];
     if (S(isAccessibilityExpanded) || S(isAccessibilityDisclosed)) return node[@"expanded"] != nil;
     if (S(isAccessibilitySelected)) return node[@"selected"] != nil;
-    if (S(accessibilityDisclosureLevel)) return node[@"level"] != nil;
+    if (S(accessibilityDisclosureLevel) || S(accessibilityDisclosedRows) || S(accessibilityDisclosedByRow)) return node[@"level"] != nil;
     if (S(accessibilityRows) || S(accessibilityVisibleRows) || S(accessibilitySelectedRows) || S(accessibilityRowCount)) return has_rows(node);
     if (S(accessibilityColumnCount)) return node[@"cols"] != nil;
     if (S(accessibilityRowIndexRange) || S(accessibilityColumnIndexRange)) return [[self accessibilityRole] isEqualToString:NSAccessibilityCellRole];
