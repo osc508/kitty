@@ -68,6 +68,14 @@ typedef bool (*GLFWhandleurlopen)(const char *);
 typedef void (*GLFWapplicationwillfinishlaunchingfun)(bool);
 typedef bool (*GLFWcocoatogglefullscreenfun)(GLFWwindow *);
 typedef void (*GLFWcocoarenderframefun)(GLFWwindow *);
+typedef enum {
+    GLFW_ACCESSIBILITY_CHILDREN,
+    GLFW_ACCESSIBILITY_FOCUSED_ELEMENT,
+    GLFW_ACCESSIBILITY_ELEMENT_AT_POINT,
+    GLFW_ACCESSIBILITY_REPLACEMENT,
+} GLFWcocoaaccessibilityquery;
+// Returns an NSArray for children, otherwise an accessibility element, or nil to use the defaults
+typedef void *(*GLFWcocoaaccessibilityfun)(GLFWwindow *, GLFWcocoaaccessibilityquery, double, double);
 
 typedef VkFlags VkMacOSSurfaceCreateFlagsMVK;
 typedef VkFlags VkMetalSurfaceCreateFlagsEXT;
@@ -229,6 +237,7 @@ typedef struct _GLFWlibraryNS {
 
     // the callback to handle url open events
     GLFWhandleurlopen url_open_callback;
+    GLFWcocoaaccessibilityfun accessibility_callback;
 
     // Active drag session (NSDraggingSession*) and view (NSView*)
     id drag_session, drag_view, drag_image;

@@ -1360,6 +1360,9 @@ class Parser:
     def selection_foreground(self, val: str, ans: dict[str, typing.Any]) -> None:
         ans['selection_foreground'] = to_color_or_none(val)
 
+    def semantic_trees(self, val: str, ans: dict[str, typing.Any]) -> None:
+        ans['semantic_trees'] = to_bool(val)
+
     def shell(self, val: str, ans: dict[str, typing.Any]) -> None:
         ans['shell'] = str(val)
 

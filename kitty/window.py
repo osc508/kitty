@@ -112,6 +112,7 @@ from .options.utils import mouse_wheel_buttons
 from .program_status import ProgramStatus
 from .progress import Progress
 from .rgb import color_from_int, to_color
+from .semantic_tree import SemanticTree
 from .terminfo import get_capabilities
 from .types import CloseEvent, MouseEvent, NeighborsMap, OverlayType, WindowGeometry, ac, run_once
 from .typing_compat import BossType, ChildType, EdgeLiteral, TabType, TypedDict
@@ -1037,6 +1038,17 @@ class Window:
         self.is_focused: bool = False
         self.progress = Progress()
         self.program_status = ProgramStatus()
+        self.semantic_tree = SemanticTree(
+            lambda x: self.screen.send_escape_code_to_child(ESC_CSI, x),
+            lambda x: self.screen.send_escape_code_to_child(ESC_OSC, x),
+            log_error,
+        )
+        self.semantic_tree_poll_timer: int | None = None
+        self.semantic_tree_refresh_timer: int | None = None
+        if is_macos:
+            from .fast_data_types import cocoa_semantic_trees_wanted
+
+            self.semantic_tree.set_wanted(cocoa_semantic_trees_wanted(), monotonic())
         self.clear_progress_timer: int = 0
         self.last_resized_at = 0.0
         self.started_at = monotonic()
@@ -1370,6 +1382,7 @@ class Window:
             update_window_visibility(self.os_window_id, self.tab_id, self.id, val)
             if val:
                 self.refresh()
+            self.semantic_tree_layout_changed()
 
     def refresh(self, reload_all_gpu_data: bool = False) -> None:
         self.screen.mark_as_dirty()
@@ -1932,6 +1945,7 @@ class Window:
         if self.destroyed or self.ignore_focus_changes or self.is_focused == focused:
             return
         self.is_focused = focused
+        self.semantic_tree_layout_changed()
         call_watchers(weakref.ref(self), 'on_focus_change', {'focused': focused})
         for c in self.actions_on_focus_change:
             try:
@@ -2168,6 +2182,79 @@ class Window:
         if changed:
             self.program_status_changed()
 
+    # Semantic trees (OSC 508) {{{
+    def foreground_process_group(self) -> int | None:
+        if self.child.child_fd is None:
+            return None
+        try:
+            return os.tcgetpgrp(self.child.child_fd)
+        except OSError:
+            return None
+
+    def semantic_trees_are_supported(self) -> bool:
+        return is_macos and get_options().semantic_trees
+
+    def semantic_tree_set_mode(self, mode: int, on: bool) -> None:
+        if on and not self.semantic_trees_are_supported():
+            return
+        had_tree = self.semantic_tree.tree is not None
+        self.semantic_tree.set_mode(mode, on, monotonic(), not self.screen.is_main_linebuf(), self.foreground_process_group())
+        if self.semantic_tree.enabled and self.semantic_tree_poll_timer is None:
+            self.semantic_tree_poll_timer = add_timer(self.poll_semantic_tree, 1.0, True)
+        if had_tree:
+            self.semantic_tree_changed()
+
+    def semantic_tree_mode_is_set(self, mode: int) -> bool | None:
+        "None means the mode is not recognized"
+        return self.semantic_tree.mode_is_set(mode) if self.semantic_trees_are_supported() else None
+
+    def semantic_tree_message(self, raw_data: memoryview, hold: bool) -> None:
+        if self.semantic_tree.handle_escape_code(raw_data, monotonic(), hold):
+            self.semantic_tree_changed()
+
+    def semantic_tree_release(self) -> None:
+        if self.semantic_tree.release():
+            self.semantic_tree_changed()
+
+    def on_alternate_screen_exit(self) -> None:
+        if self.semantic_tree.on_alternate_screen_exit():
+            self.semantic_tree_changed()
+
+    def end_semantic_tree(self) -> None:
+        if self.semantic_tree.end():
+            self.semantic_tree_changed()
+
+    def poll_semantic_tree(self, timer_id: int | None) -> None:
+        if self.semantic_tree.poll(monotonic(), self.foreground_process_group()):
+            self.semantic_tree_changed()
+        if not self.semantic_tree.enabled and self.semantic_tree_poll_timer is not None:
+            remove_timer(self.semantic_tree_poll_timer)
+            self.semantic_tree_poll_timer = None
+
+    def semantic_tree_changed(self) -> None:
+        # Programs can update far more often than anyone can listen, so present
+        # only the latest tree, once per iteration of the main loop
+        if self.semantic_tree_refresh_timer is None and not self.destroyed:
+            self.semantic_tree_refresh_timer = add_timer(self.present_semantic_tree, 0, False)
+
+    def present_semantic_tree(self, timer_id: int | None = None) -> None:
+        from .fast_data_types import cocoa_semantic_tree_announce, cocoa_update_semantic_tree
+
+        self.semantic_tree_refresh_timer = None
+        if self.destroyed:
+            return
+        cocoa_update_semantic_tree(self.id, self.semantic_tree.as_json())
+        for a in self.semantic_tree.take_announcements():
+            cocoa_semantic_tree_announce(self.id, a.text, a.assertive)
+
+    def semantic_tree_layout_changed(self) -> None:
+        if is_macos:
+            from .fast_data_types import cocoa_semantic_tree_layout_changed
+
+            cocoa_semantic_tree_layout_changed()
+
+    # }}}
+
     def program_status_seen_by_user(self) -> None:
         if self.program_status.on_seen_by_user():
             self.program_status_changed()
@@ -2255,6 +2342,8 @@ class Window:
 
     def on_reset(self, is_hard_reset: bool = True) -> None:
         from .progress import ProgressState
+
+        self.end_semantic_tree()
 
         if is_hard_reset and self.program_status.clear():
             self.program_status_changed()
@@ -2607,6 +2696,7 @@ class Window:
         else:
             if is_start is False and self.program_status.on_process_exit_or_prompt():  # a new shell prompt
                 self.program_status_changed()
+            self.end_semantic_tree()
             self.handle_cmd_end(cmdline)
 
     # }}}
@@ -2733,6 +2823,15 @@ class Window:
             remove_timer(self.clear_progress_timer)
             self.clear_progress_timer = 0
         self._stop_border_flash_timer()
+        for timer_id in (self.semantic_tree_poll_timer, self.semantic_tree_refresh_timer):
+            if timer_id is not None:
+                remove_timer(timer_id)
+        self.semantic_tree_poll_timer = self.semantic_tree_refresh_timer = None
+        self.semantic_tree = SemanticTree()  # its callbacks refer to this window
+        if is_macos:
+            from .fast_data_types import cocoa_update_semantic_tree
+
+            cocoa_update_semantic_tree(self.id, b'')
         self.clipboard_request_manager.close()
         del self.kitten_result_processors
         if hasattr(self, 'screen'):

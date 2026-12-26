@@ -4650,6 +4650,7 @@ screen_toggle_screen_buffer(Screen *self, bool save_cursor, bool clear_alt_scree
         self->key_encoding_flags = self->main_key_encoding_flags;
         if (save_cursor) screen_restore_cursor(self);
         self->grman = self->main_grman;
+        CALLBACK("on_alternate_screen_exit", NULL);
     }
     screen_history_scroll(self, SCROLL_FULL, false);
     self->is_dirty = true;
@@ -4758,6 +4759,9 @@ set_mode_from_const(Screen *self, unsigned int mode, bool val) {
             self->modes.mINBAND_RESIZE_NOTIFICATION = val;
             if (val) CALLBACK("notify_child_of_resize", NULL);
             break;
+        case SEMANTIC_TREE:
+        case SEMANTIC_TREE_ACTIONS:
+        case SEMANTIC_TREE_TEXT_ACTIONS: CALLBACK("semantic_tree_set_mode", "IO", mode >> 5, val ? Py_True : Py_False); break;
         case VISIBILITY_REPORTS:
             self->modes.mVISIBILITY_REPORTS = val;
             if (val) send_visibility_report(self);
@@ -6209,6 +6213,18 @@ report_device_status(Screen *self, unsigned int which, bool private) {
     }
 }
 
+static unsigned
+semantic_tree_mode_status(Screen *self, unsigned mode) {
+    if (self->callbacks == Py_None) return 0;
+    RAII_PyObject(ret, PyObject_CallMethod(self->callbacks, "semantic_tree_mode_is_set", "I", mode));
+    if (!ret) {
+        PyErr_Print();
+        return 0;
+    }
+    if (ret == Py_None) return 0;
+    return ret == Py_True ? 1 : 2;
+}
+
 void
 report_mode_status(Screen *self, unsigned int which, bool private) {
     unsigned int q = private ? which << 5 : which;
@@ -6236,6 +6252,9 @@ report_mode_status(Screen *self, unsigned int which, bool private) {
         KNOWN_MODE(IME_INPUT);
 #undef KNOWN_MODE
         case IME_OPEN_CLOSE: ans = self->modes.mIME_INPUT ? 1 : 2; break;
+        case SEMANTIC_TREE:
+        case SEMANTIC_TREE_ACTIONS:
+        case SEMANTIC_TREE_TEXT_ACTIONS: ans = semantic_tree_mode_status(self, which); break;
         case ALTERNATE_SCREEN: ans = self->linebuf == self->alt_linebuf ? 1 : 2; break;
         case MOUSE_BUTTON_TRACKING: ans = self->modes.mouse_tracking_mode == BUTTON_MODE ? 1 : 2; break;
         case MOUSE_MOTION_TRACKING: ans = self->modes.mouse_tracking_mode == MOTION_MODE ? 1 : 2; break;
@@ -6484,6 +6503,14 @@ osc_context(Screen *self, PyObject *ctx) {
 void
 program_status_report(Screen *self, PyObject *data) {
     CALLBACK("program_status_report", "O", data);
+}
+
+void
+semantic_tree_message(Screen *self, PyObject *data) {
+    // While rendering is paused the tree describes a frame that is not shown yet
+    const bool hold = self->paused_rendering.expires_at != 0;
+    if (hold) self->semantic_tree_messages_held = true;
+    CALLBACK("semantic_tree_message", "OO", data, hold ? Py_True : Py_False);
 }
 
 void
@@ -6829,6 +6856,10 @@ screen_pause_rendering(Screen *self, bool pause, int for_in_ms) {
         // cache entries, and the glyph protocol glyphs they hold, alive
         if (self->paused_rendering.linebuf) linebuf_clear(self->paused_rendering.linebuf, BLANK_CHAR);
         ssr_release_pause_capture(self);
+        if (self->semantic_tree_messages_held) {
+            self->semantic_tree_messages_held = false;
+            CALLBACK("semantic_tree_release", NULL);
+        }
         return true;
     }
     if (self->paused_rendering.expires_at) return false;
