@@ -41,6 +41,7 @@ typedef enum { LIVE_OFF, LIVE_POLITE, LIVE_ASSERTIVE } Liveness;
     NSSet<NSNumber *> *shown; // the nodes that are not hidden, or inside one that is
     // What the user was last told about the nodes they are at
     NSDictionary<NSNumber *, NSDictionary *> *known_texts;
+    NSString *last_item; // what the last item that had the focus says
     // When a new name was last said, and when the next one will be, if not zero
     CFTimeInterval renamed_at, rename_due;
 }
@@ -100,6 +101,11 @@ is_item(NSDictionary *node) {
     static NSSet *roles = nil;
     if (!roles) roles = [[NSSet alloc] initWithObjects:@"option", @"treeitem", @"row", @"menuitem", @"menuitemcheckbox", @"menuitemradio", nil];
     return [roles containsObject:node[@"role"]];
+}
+
+static bool
+is_editable_combobox(NSDictionary *node) {
+    return role_is(node, @"combobox") && is_text_field(node);
 }
 
 static Liveness
@@ -331,6 +337,7 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     [elements release];
     [shown release];
     [known_texts release];
+    [last_item release];
     [data release];
     [super dealloc];
 }
@@ -613,6 +620,14 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     SemanticElement *focus = [self focused];
     if (!focus || is_dialog(focus->node)) return;
     const bool moved = focus != old_focus;
+    // VoiceOver does not say an item of a combo box again if it was the last one
+    // it said, not even when the user has typed in between.
+    NSString *current = is_item(focus->node) ? [self textOf:focus->node] : nil;
+    const bool repeats = moved && current && [current isEqualToString:last_item] && old_focus && role_is(old_focus->node, @"combobox");
+    if (current) {
+        [last_item release];
+        last_item = [current copy];
+    }
     SemanticElement *dialog = [self dialogsAround:focus].firstObject, *place = nil;
     if (!moved || [old_dialogs containsObject:dialog]) dialog = nil;
     if (moved && !dialog) {
@@ -623,7 +638,7 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     // is in the field. From an item, the focus goes back to the field when the
     // user types, and then the item would talk over the echo.
     const bool opens = !had_item && [self activeItemOf:focus->node];
-    if (!dialog && !place && !opens) return;
+    if (!dialog && !place && !opens && !repeats) return;
     // VoiceOver cuts off an announcement when it starts on the element that
     // has the focus. One that comes once it has started waits its turn. After
     // 300 ms it sometimes says nothing.
@@ -631,6 +646,10 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
         if (trees[@(window_id)] != self) return;
         SemanticElement *now = [self focused];
         NSMutableArray *parts = [NSMutableArray array];
+        if (repeats && now == focus) {
+            [parts addObject:[self textOf:focus->node]];
+            if (help(focus->node)) [parts addObject:help(focus->node)];
+        }
         if (dialog && [self dialogsAround:now].firstObject == dialog) [parts addObject:[self introductionOfDialog:dialog->node]];
         if (place && [self placeAround:now] == place) [parts addObject:[self nameOf:place->node]];
         SemanticElement *item = opens && now == focus ? [self activeItemOf:focus->node] : nil;
@@ -639,7 +658,8 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
             if (help(item->node)) [parts addObject:help(item->node)];
         }
         [parts removeObject:@""];
-        [self announce:[parts componentsJoinedByString:@", "] assertive:false];
+        // VoiceOver starts on its hint for the item, which would come first.
+        [self announce:[parts componentsJoinedByString:@", "] assertive:repeats];
     });
 }
 
@@ -807,6 +827,14 @@ same(id a, id b) {
 }
 
 - (NSAccessibilityRole)accessibilityRole {
+    // VoiceOver takes the items of a combo box for completions of what is in it,
+    // and cuts off the one that was chosen: "Bl" for "Blueberry". It does not if
+    // this is a text field while the user is in the list. While they type it has
+    // to be a combo box, or VoiceOver misses letters.
+    if (is_editable_combobox(node)) {
+        SemanticElement *focus = [tree focused];
+        if (focus && is_item(focus->node)) return NSAccessibilityTextFieldRole;
+    }
     return platform_role(node)[0];
 }
 
@@ -818,6 +846,7 @@ same(id a, id b) {
 - (NSString *)accessibilityRoleDescription {
     // The platform only knows a window by this name, and calls this a group
     if (is_dialog(node)) return NSAccessibilityRoleDescription(NSAccessibilityWindowRole, NSAccessibilityDialogSubrole);
+    if (is_editable_combobox(node)) return NSAccessibilityRoleDescription(NSAccessibilityComboBoxRole, nil);
     return NSAccessibilityRoleDescription([self accessibilityRole], [self accessibilitySubrole]);
 }
 
