@@ -195,6 +195,11 @@ def clean_node(raw: Any) -> Node:
         if val is not None:
             ans[key] = val
 
+    def renamed(key: str, old_key: str) -> Any:
+        "Programs that are already out send the names from before draft 0.3.22"
+        ans = raw.get(key)
+        return raw.get(old_key) if ans is None else ans
+
     for key in STRING_FIELDS:
         if isinstance(raw.get(key), str):
             ans[key] = clean_text(raw[key])
@@ -217,16 +222,16 @@ def clean_node(raw: Any) -> Node:
         ans['checked'] = checked
     if isinstance(live, str) and live in ('off', 'polite', 'assertive'):
         ans['live'] = live
-    put('active', as_int(raw.get('active'), 1))
+    put('active', as_int(renamed('active_descendant', 'active'), 1))
     put('bounds', clean_bounds(raw.get('bounds')))
     # Any mistake counts as true, so that it cannot expose a password
-    if raw.get('protected') is not None and raw['protected'] is not False:
+    if any(raw.get(key) is not None and raw[key] is not False for key in ('secret', 'protected')):
         ans['protected'] = True
     else:
         # these must not be sent for a protected node, they are dropped if the program got that wrong
         if isinstance(raw.get('value'), str):
             ans['value'] = clean_text(raw['value'], MAX_VALUE_BYTES, ans.get('multiline', False) or role in MULTILINE_ROLES)
-        put('sel', clean_sel(raw.get('sel')))
+        put('sel', clean_sel(renamed('selection', 'sel')))
     return ans
 
 

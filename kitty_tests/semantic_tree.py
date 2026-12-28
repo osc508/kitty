@@ -212,6 +212,15 @@ class TestSemanticTree(BaseTest):
         # passwords
         t = check(full(node(1, 'textbox', protected=True, value='secret', sel={'anchor': 0, 'focus': 1})))
         self.assertFalse({'value', 'sel'} & set(t.nodes[1]))
+        # three fields have new names since draft 0.3.22, the old ones still work
+        new = {'active_descendant': 7, 'selection': {'anchor': 1, 'focus': 2}}
+        for fields in (new, {'active': 7, 'sel': new['selection']}, {**new, 'active': 8, 'sel': {'anchor': 0, 'focus': 0}}):
+            n = check(full(node(1, 'combobox', value='ab', **fields))).nodes[1]
+            self.ae((n['active'], n['sel']), (7, new['selection']))
+        for fields in ({'secret': True}, {'secret': 'no'}, {'secret': 0}, {'secret': True, 'protected': False}, {'secret': False, 'protected': True}):
+            n = check(full(node(1, 'textbox', value='hunter2', **fields))).nodes[1]
+            self.assertTrue(n['protected'])
+            self.assertNotIn('value', n)
         # what is in trees must not be logged
         secret = 'hunter2'
         for u in (full(node(1, label=secret + '\x00')), full(node(1, children=secret)), full(node(secret)), full(secret)):
