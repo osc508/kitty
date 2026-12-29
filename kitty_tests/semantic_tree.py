@@ -10,7 +10,6 @@ from kitty.fast_data_types import ESC_CSI, ESC_OSC
 from kitty.semantic_tree import (
     BAD_TREE_RETRY,
     BAD_TREE_TRIES,
-    CAPABILITIES,
     DEMAND,
     DEMAND_RETRY,
     IDLE,
@@ -24,10 +23,15 @@ from kitty.semantic_tree import (
     InvalidUpdate,
     SemanticTree,
     apply_update,
+    capabilities,
     decode_payload,
+    new_key,
 )
 
 from .base import BaseTest, Callbacks, parse_bytes
+
+KEY = '12345.54321.33333'
+CAPABILITIES = capabilities(KEY)
 
 
 def node(node_id, role='text', **kw):
@@ -54,7 +58,7 @@ def body(payload, params=None):
     else:
         # lone surrogates can only be sent escaped
         data = json.dumps(payload, ensure_ascii='\ud800' in json.dumps(payload, ensure_ascii=False)).encode()
-    return f'{params};'.encode() + standard_b64encode(data).rstrip(b'=')
+    return f'{params}:k={KEY};'.encode() + standard_b64encode(data).rstrip(b'=')
 
 
 def chunked(payload, group, size=40):
@@ -74,6 +78,7 @@ class TestSemanticTree(BaseTest):
     def session(self, wanted=True, modes=(MODE_NUMERIC_ACTIONS,)):
         self.sent, self.osc, self.logged = [], [], []
         s = SemanticTree(self.sent.append, self.osc.append, self.logged.append)
+        s.new_key = lambda: KEY
         s.set_wanted(wanted, 0)
         s.set_mode(MODE_SESSION, True, 0)
         for m in modes:
@@ -88,7 +93,7 @@ class TestSemanticTree(BaseTest):
     def test_semantic_tree_lifecycle(self):
         s = self.session(wanted=False)
         self.ae(self.take(), [CAPABILITIES])
-        self.ae(CAPABILITIES, '?508;1;1;4;1024;10000;7y')
+        self.ae(CAPABILITIES, '?508;1;1;4;1024;10000;7;12345;54321;33333y')
         s.set_wanted(True, 0)
         s.set_wanted(True, 0)
         self.ae(self.take(), [DEMAND])
@@ -165,7 +170,7 @@ class TestSemanticTree(BaseTest):
         send({'seq': 5, 'region': None})
         self.assertIsNone(s.tree.region)
         self.ae(json.loads(s.as_json())['region'], {})
-        s.handle_escape_code(b't=clear', 0)
+        s.handle_escape_code(f't=clear:k={KEY}'.encode(), 0)
         self.assertIsNone(s.tree)
         self.ae(s.as_json(), b'')
         self.ae(self.take(), [])
@@ -258,9 +263,41 @@ class TestSemanticTree(BaseTest):
         for i, c in enumerate(chunked(TREE, 3)):
             s.handle_escape_code(c, 0)
         self.assertIsNotNone(s.tree)
-        discarded((0, b't=update:f=1;!!!!'))
+        discarded((0, f't=update:f=1:k={KEY};!!!!'.encode()))
         discarded((0, body(b'{nope', 't=update:f=1')))
-        discarded((0, b't=update:f=1;' + b'A' * MAX_SEQUENCE_BYTES))
+        discarded((0, f't=update:f=1:k={KEY};'.encode() + b'A' * MAX_SEQUENCE_BYTES))
+
+    def test_semantic_tree_keys(self):
+        a, b = new_key(), new_key()
+        self.assertNotEqual(a, b)
+        for part in a.split('.'):
+            self.assertTrue(1 <= int(part) <= 65535 and str(int(part)) == part, a)
+
+        s = self.session()
+        self.take()
+        wrong = '', ':k=', ':k=1.1.1', f':k={KEY}.1', f':k=0{KEY}', f':k={KEY[:-1]}'
+        for k in wrong:
+            self.assertFalse(s.handle_escape_code(body(TREE).replace(f':k={KEY}'.encode(), k.encode()), 0), k)
+            self.assertIsNone(s.tree)
+        # they do not interrupt a chunked message, postpone a retry or ask for a new tree
+        first, *rest = chunked(TREE, 1)
+        s.handle_escape_code(first, 0)
+        s.handle_escape_code(b't=clear', 0)
+        s.handle_escape_code(b't=update:f=1:i=1:n=1;AAAA', 0)
+        for c in rest:
+            s.handle_escape_code(c, 0)
+        self.assertIsNotNone(s.tree)
+        s.handle_escape_code(body({'seq': 9}, 't=update').replace(f':k={KEY}'.encode(), b''), 0)
+        s.handle_escape_code(b't=clear', 0)
+        self.assertIsNotNone(s.tree)
+        self.ae(self.take(), [])
+        self.ae(self.logged, [])
+        # every session has its own, also if the mode was already set
+        s.new_key = lambda: '1.2.3'
+        s.set_mode(MODE_SESSION, True, 0)
+        self.ae(self.take()[0], '?508;1;1;4;1024;10000;7;1;2;3y')
+        self.assertFalse(s.handle_escape_code(body(TREE), 0))
+        self.assertTrue(s.handle_escape_code(body(TREE).replace(KEY.encode(), b'1.2.3'), 0))
 
     def test_semantic_tree_actions_and_announcements(self):
         s = self.session()
@@ -299,6 +336,7 @@ class TestSemanticTree(BaseTest):
                 self.tree = SemanticTree(
                     lambda x: self.screen.send_escape_code_to_child(ESC_CSI, x), lambda x: self.screen.send_escape_code_to_child(ESC_OSC, x)
                 )
+                self.tree.new_key = lambda: KEY
                 self.tree.set_wanted(True, 0)
                 self.supported = False
 
@@ -338,7 +376,7 @@ class TestSemanticTree(BaseTest):
         # nothing is printed
         self.ae(str(s.line(0)), '')
         # updates are in step with synchronized output
-        send(b'\x1b[?2026h\x1b]508;t=clear\x1b\\')
+        send(f'\x1b[?2026h\x1b]508;t=clear:k={KEY}\x1b\\'.encode())
         self.assertIsNotNone(c.tree.tree)
         send(b'\x1b[?2026l')
         self.assertIsNone(c.tree.tree)

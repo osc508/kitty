@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # License: GPLv3 Copyright: 2026, Kovid Goyal <kovid at kovidgoyal.net>
 
-# Semantic Tree Protocol (OSC 508), draft 0.3.15, see https://osc508.github.io/spec/
+# Semantic Tree Protocol (OSC 508), draft 0.3.25, see https://osc508.github.io/spec/
 #
 # Programs describe their interface as a tree of controls, that is handed to
 # the accessibility API of the platform. A tree is text that a program wrote,
@@ -16,6 +16,7 @@ import json
 import re
 from collections.abc import Callable
 from math import isfinite
+from secrets import randbelow
 from typing import Any, NamedTuple
 
 from .fast_data_types import base64_decode, base64_encode
@@ -52,8 +53,9 @@ ANNOUNCEMENTS_PER_SECOND = 4
 
 FLAG_NUMERIC_ACTIONS, FLAG_TEXT_ACTIONS, FLAG_BOUNDS = 1, 2, 4
 CAPABILITIES = (
-    f'?{OSC_CODE};1;{VERSION};{MAX_SEQUENCE_BYTES // 1024};{MAX_MESSAGE_BYTES // 1024};{MAX_NODES};{FLAG_NUMERIC_ACTIONS | FLAG_TEXT_ACTIONS | FLAG_BOUNDS}y'
+    f'?{OSC_CODE};1;{VERSION};{MAX_SEQUENCE_BYTES // 1024};{MAX_MESSAGE_BYTES // 1024};{MAX_NODES};{FLAG_NUMERIC_ACTIONS | FLAG_TEXT_ACTIONS | FLAG_BOUNDS}'
 )
+MAX_KEY_PART = 65535
 # A demand's reason is 1 when resynchronising after a rejected update, and absent when a consumer starts wanting trees
 DEMAND, RESYNC, IDLE = f'?{OSC_CODE};2y', f'?{OSC_CODE};2;1y', f'?{OSC_CODE};3y'
 
@@ -337,12 +339,26 @@ def apply_update(old: Tree | None, update: dict[str, Any]) -> Tree:
     return Tree(name, seq, root, focus if focus in reachable else root, presentation, region, reachable)
 
 
+def new_key() -> str:
+    """
+    The key that tells the program that started a session from text that is only printed, such as a file or a log.
+    It is sent to the program with the capabilities, where printed text cannot see it, and every sequence has to
+    repeat it. It must never be logged. No part of it is zero, as an empty parameter counts as zero.
+    """
+    return '.'.join(str(1 + randbelow(MAX_KEY_PART)) for _ in range(3))
+
+
+def capabilities(key: str) -> str:
+    return f'{CAPABILITIES};{key.replace(".", ";")}y'
+
+
 class Params(NamedTuple):
     kind: str
     id: int | None = None
     index: int | None = None
     more: bool = False
     full: bool = False
+    key: str = ''
 
 
 def parse_params(raw: str) -> Params | None:
@@ -359,7 +375,7 @@ def parse_params(raw: str) -> Params | None:
         val = vals.get(key, '')
         return int(val) if number_pat.fullmatch(val) and int(val) < 2**31 else None
 
-    return Params(kind, num('i'), num('n'), vals.get('m') == '1', kind == 'update' and vals.get('f') == '1')
+    return Params(kind, num('i'), num('n'), vals.get('m') == '1', kind == 'update' and vals.get('f') == '1', vals.get('k', ''))
 
 
 class Partial(NamedTuple):
@@ -372,7 +388,8 @@ class Partial(NamedTuple):
 class Assembler:
     "Puts chunked messages back together"
 
-    def __init__(self) -> None:
+    def __init__(self, key: str = '') -> None:
+        self.key = key
         self.partial: Partial | None = None
 
     def add(self, body: bytes, now: float) -> tuple[Params, bytes | None] | None:
@@ -383,7 +400,9 @@ class Assembler:
         """
         head, _, payload = body.partition(b';')
         params = parse_params(str(head, 'utf-8', 'replace'))
-        if params is None:
+        # A sequence without the session key is text that was only printed, such as a file that contains one. It is as
+        # if it was not there, so it does not interrupt a chunked message either.
+        if params is None or not self.key or params.key != self.key:
             return None
         p, self.partial = self.partial, None
         if p is not None:
@@ -454,6 +473,8 @@ class SemanticTree:
         # Whether some consumer wants trees, outlives sessions
         self.wanted = False
         self.enabled = False
+        # Tests need keys that they know
+        self.new_key: Callable[[], str] = new_key
         self.clear_session()
 
     def clear_session(self) -> None:
@@ -480,7 +501,10 @@ class SemanticTree:
                 self.enabled = True
                 self.started_on_alternate_screen = on_alternate_screen
                 self.foreground_process_group = foreground_process_group
-                self.send_csi(CAPABILITIES)
+                # every session gets a new key, also if the mode was already set
+                key = self.new_key()
+                self.assembler = Assembler(key)
+                self.send_csi(capabilities(key))
                 if self.wanted:
                     self.demand(now)
         elif self.enabled:
@@ -538,7 +562,6 @@ class SemanticTree:
         Returns True if there is a new tree or something to announce. When hold is True, the output
         of the program is synchronized, and messages take effect when release() is called.
         """
-        # Trees cannot be started by stray output, such as a file that contains one
         if not self.enabled:
             return False
         try:
