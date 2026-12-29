@@ -44,8 +44,21 @@ typedef enum { LIVE_OFF, LIVE_POLITE, LIVE_ASSERTIVE } Liveness;
     NSString *last_item; // what the last item that had the focus says
     // When a new name was last said, and when the next one will be, if not zero
     CFTimeInterval renamed_at, rename_due;
+    // When the text of the field that has the focus last changed, and when its
+    // current item last became another one
+    CFTimeInterval typed_at, suggested_at;
+    bool waits_for_pause; // whether that item waits for the user to stop typing
+    // The suggestion that was said last, and when VoiceOver may be done with it
+    NSString *suggestion;
+    CFTimeInterval suggestion_until;
 }
 @end
+
+// How long typing has to stop before a suggestion is said, or the echo of the
+// next letter cuts it off
+static const CFTimeInterval typing_pause = 0.25;
+// Roughly how long a character takes to say. Nothing tells when VoiceOver is done.
+static const CFTimeInterval time_per_character = 0.05;
 
 // kitty window id -> tree
 static NSMutableDictionary<NSNumber *, SemanticTree *> *trees = nil;
@@ -338,6 +351,7 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     [shown release];
     [known_texts release];
     [last_item release];
+    [suggestion release];
     [data release];
     [super dealloc];
 }
@@ -526,15 +540,87 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
         NSDictionary *node = e->node;
         NSMutableDictionary *text = [NSMutableDictionary dictionaryWithObjectsAndKeys:node[@"role"], @"role", [self nameOf:node], @"name", nil];
         if (!is_text_field(node) && !flag(node, @"protected") && !node[@"num"]) text[@"value"] = node[@"value"];
+        text[@"description"] = node[@"description"];
         text[@"help"] = help(node);
         ans[node[@"id"]] = text;
     }
     return ans;
 }
 
+static CFTimeInterval
+time_now(void) {
+    return NSProcessInfo.processInfo.systemUptime;
+}
+
+// VoiceOver's own keys count too
+static CFTimeInterval
+time_since_key(void) {
+    return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGEventKeyDown);
+}
+
 - (void)setKnownTexts:(NSDictionary *)texts {
     [known_texts autorelease];
     known_texts = [texts copy];
+}
+
+- (void)know:(NSDictionary *)text of:(NSNumber *)key {
+    NSMutableDictionary *known = [NSMutableDictionary dictionaryWithDictionary:known_texts];
+    known[key] = text;
+    [self setKnownTexts:known];
+}
+
+- (void)setSuggestion:(NSString *)name until:(CFTimeInterval)time {
+    [suggestion autorelease];
+    suggestion = [name copy];
+    suggestion_until = time;
+}
+
+- (void)startsSaying:(NSDictionary *)text {
+    const NSUInteger length = [text[@"name"] length] + [text[@"value"] length] + [text[@"help"] length];
+    [self setSuggestion:text[@"name"] until:time_now() + length * time_per_character];
+}
+
+// Returns whether another item is current because of what the user typed. It is
+// said like the same item with a new name, once they pause. Programs can update
+// the items after the field, even after the next key, so what counts is whether
+// the last key changed the text or came right after one that did. The arrow keys
+// do not change it, or they fill in the item itself.
+- (bool)followTypingFrom:(SemanticElement *)old_focus item:(SemanticElement *)old_item nodes:(NSDictionary<NSNumber *, NSDictionary *> *)old_nodes {
+    SemanticElement *focus = [self focused], *item = focus ? [self activeItemOf:focus->node] : nil;
+    const CFTimeInterval now = time_now();
+    NSString *value = focus && focus->node[@"value"] ? focus->node[@"value"] : @"";
+    bool edited = false;
+    if (focus && is_text_field(focus->node)) {
+        NSDictionary *before = old_nodes[focus->node[@"id"]];
+        edited = before && ![before[@"value"] ? before[@"value"] : @"" isEqual:value];
+        if (edited) typed_at = now;
+    }
+    if (!item || focus != old_focus) {
+        waits_for_pause = false;
+        return false;
+    }
+    NSNumber *key = item->node[@"id"];
+    const bool is_new = item != old_item;
+    const bool is_renamed = !is_new && old_nodes[key] && ![[self nameOf:old_nodes[key]] isEqual:[self nameOf:item->node]];
+    if (is_new || is_renamed) suggested_at = now;
+    NSDictionary *text = [self textsAtUser][key];
+    if (typed_at <= 0 || typed_at < now - MAX(time_since_key(), typing_pause) || ![text[@"name"] length] || [text[@"name"] isEqual:value]) {
+        // Another key made it current, so it does not have to wait
+        if (is_new || is_renamed) waits_for_pause = false;
+        return false;
+    }
+    NSDictionary *nothing = @{@"role" : text[@"role"], @"name" : @""};
+    if (is_new) {
+        NSDictionary *before = old_item ? known_texts[old_item->node[@"id"]] : nil;
+        bool is_same = before != nil;
+        for (NSString *part in @[ @"name", @"value", @"description" ]) is_same = is_same && (before[part] == text[part] || [before[part] isEqual:text[part]]);
+        [self know:is_same ? text : nothing of:key];
+    }
+    // It is said again if it was still being said when the user typed
+    const bool is_cut_off = edited && [suggestion isEqual:text[@"name"]] && now < suggestion_until;
+    if (is_cut_off) [self know:nothing of:key];
+    if (is_new || is_renamed || is_cut_off) waits_for_pause = true;
+    return is_new;
 }
 
 // Say so when a node that the user is at gets another name. It stays the same
@@ -558,23 +644,43 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     // Names that change by themselves, such as a percentage, would never stop
     // talking, so without a key press they have to wait longer. The least wait
     // lets VoiceOver begin on a focused element first, as with dialogs.
-    const CFTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    const CFTimeInterval key_at = now - CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGEventKeyDown);
-    const CFTimeInterval due = MAX(now + 0.15, renamed_at > 0 ? renamed_at + (key_at > renamed_at ? 0.5 : 5) : 0);
+    const CFTimeInterval now = time_now(), key_at = now - time_since_key();
+    const CFTimeInterval gap = key_at <= renamed_at ? 5 : waits_for_pause ? 0 : 0.5;
+    const CFTimeInterval due = MAX(now + 0.15, renamed_at > 0 ? renamed_at + gap : 0);
     // A key press can bring it forward, and then the later call does nothing
     if (rename_due > 0 && rename_due <= due) return;
-    rename_due = due;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((due - now) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    [self sayRenamesAfter:due - now];
+}
+
+- (void)sayRenamesAfter:(CFTimeInterval)seconds {
+    rename_due = time_now() + seconds;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (trees[@(window_id)] == self) [self sayRenames];
     });
 }
 
 - (void)sayRenames {
-    const CFTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    const CFTimeInterval now = time_now();
     // Timers may be a little early
     if (rename_due <= 0 || now < rename_due - 0.01) return;
     rename_due = 0;
     NSDictionary<NSNumber *, NSDictionary *> *texts = [self textsAtUser];
+    SemanticElement *focus = [self focused], *item = focus ? [self activeItemOf:focus->node] : nil;
+    NSDictionary *item_text = item ? texts[item->node[@"id"]] : nil, *item_known = item ? known_texts[item->node[@"id"]] : nil;
+    if (item_text && item_known && [item_known[@"role"] isEqual:item_text[@"role"]] && ![item_known[@"name"] isEqual:item_text[@"name"]]) {
+        const CFTimeInterval since_key = time_since_key(), key_at = now - since_key;
+        if (waits_for_pause && typing_pause - since_key > 0.01) {
+            [self sayRenamesAfter:typing_pause - since_key];
+            return;
+        }
+        // A key that neither changed the text nor the item, such as Return,
+        // means that the user is done with it, unless they type on
+        if (waits_for_pause && typed_at < key_at && suggested_at < key_at) {
+            [self know:item_text of:item->node[@"id"]];
+            [self setSuggestion:item_text[@"name"] until:INFINITY];
+        } else [self startsSaying:item_text];
+        waits_for_pause = false;
+    }
     NSMutableDictionary *known = [NSMutableDictionary dictionaryWithDictionary:known_texts];
     for (NSNumber *key in [texts.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         NSDictionary *old = known_texts[key], *text = texts[key];
@@ -656,6 +762,11 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
         if (item) {
             [parts addObject:[self textOf:item->node]];
             if (help(item->node)) [parts addObject:help(item->node)];
+            NSDictionary *text = [self textsAtUser][item->node[@"id"]];
+            if (text) {
+                [self know:text of:item->node[@"id"]];
+                [self startsSaying:text];
+            }
         }
         [parts removeObject:@""];
         // VoiceOver starts on its hint for the item, which would come first.
@@ -675,6 +786,16 @@ selected_children(NSDictionary *node, NSDictionary<NSNumber *, NSDictionary *> *
 static bool
 same(id a, id b) {
     return a == b || [a isEqual:b];
+}
+
+// A suggestion that is announced must not be reported as well
+static bool
+selection_changed(
+    NSDictionary *before, NSDictionary<NSNumber *, NSDictionary *> *old_nodes, NSDictionary *now, NSDictionary<NSNumber *, NSDictionary *> *nodes,
+    SemanticElement *suggested
+) {
+    NSArray *selected = selected_children(now, nodes);
+    return !same(selected_children(before, old_nodes), selected) && !(suggested && [selected isEqual:@[ suggested->node[@"id"] ]]);
 }
 
 // Returns whether controls came, went or moved
@@ -732,6 +853,8 @@ same(id a, id b) {
         e->tree = nil;
         layout_changed = true;
     }
+    SemanticElement *focus = [self focused], *item = focus ? [self activeItemOf:focus->node] : nil;
+    SemanticElement *suggested = [self followTypingFrom:old_focus item:old_item nodes:old_nodes] ? item : nil;
     for (NSNumber *key in elements) {
         SemanticElement *e = elements[key];
         NSDictionary *before = old_nodes[key], *now = e->node;
@@ -741,7 +864,7 @@ same(id a, id b) {
         }
         if (before == now || [before isEqual:now]) {
             // The selected state is in the children
-            if (!same(selected_children(before, old_nodes), selected_children(now, nodes)))
+            if (selection_changed(before, old_nodes, now, nodes, suggested))
                 NSAccessibilityPostNotification(
                     e, has_rows(now) ? NSAccessibilitySelectedRowsChangedNotification : NSAccessibilitySelectedChildrenChangedNotification);
             continue;
@@ -753,18 +876,19 @@ same(id a, id b) {
         if (now[@"expanded"] && !same(before[@"expanded"], now[@"expanded"]) && (role_is(now, @"treeitem") || role_is(now, @"row")))
             NSAccessibilityPostNotification(
                 e, flag(now, @"expanded") ? NSAccessibilityRowExpandedNotification : NSAccessibilityRowCollapsedNotification);
-        if (!same(selected_children(before, old_nodes), selected_children(now, nodes)))
+        if (selection_changed(before, old_nodes, now, nodes, suggested))
             NSAccessibilityPostNotification(
                 e, has_rows(now) ? NSAccessibilitySelectedRowsChangedNotification : NSAccessibilitySelectedChildrenChangedNotification);
     }
 
     // The focus stays in the field, where the user is typing, so this is how
-    // browsers say that another item is current
-    SemanticElement *focus = [self focused], *item = focus ? [self activeItemOf:focus->node] : nil;
-    if (item && item != old_item && window_has_keyboard(window_id))
+    // browsers say that another item is current. After typing, VoiceOver would
+    // start on the item and then cut it off to echo the letter, so it is announced
+    // instead.
+    if (item && item != old_item && !suggested && window_has_keyboard(window_id))
         NSAccessibilityPostNotification(focus, NSAccessibilitySelectedChildrenChangedNotification);
 
-    [self introduceFrom:old_focus hadItem:had_item dialogs:old_dialogs place:old_place named:old_place_name];
+    [self introduceFrom:old_focus hadItem:had_item || suggested dialogs:old_dialogs place:old_place named:old_place_name];
     [self announceRenames];
 
     // What was already there when the program appeared is not news, unless it is an alert
