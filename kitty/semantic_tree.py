@@ -35,6 +35,7 @@ MAX_CHILDREN = 2000
 MAX_TEXT_BYTES = 1024
 MAX_VALUE_BYTES = 16 * 1024
 MAX_CUSTOM_ACTIONS = 16
+MAX_RELATED = 16
 MAX_ID = 2**32 - 1
 MAX_SEQ = 2**53 - 1
 MAX_INT = 2**63
@@ -175,6 +176,17 @@ def clean_sel(x: Any) -> dict[str, int] | None:
     return None if anchor is None or focus is None else {'anchor': anchor, 'focus': focus}
 
 
+def clean_related(ids: list[Any]) -> list[int]:
+    "Only the first different ids count, up to a limit"
+    ans: list[int] = []
+    for x in ids:
+        if (i := as_int(x, 1)) is not None and i not in ans:
+            ans.append(i)
+            if len(ans) == MAX_RELATED:
+                break
+    return ans
+
+
 def clean_node(raw: Any) -> Node:
     """
     Fields that cannot be used are left out. Only a mistake in what the shape of the tree depends on, a broken limit or
@@ -212,7 +224,7 @@ def clean_node(raw: Any) -> Node:
         put(key, as_int(raw.get(key), least))
     for key in ID_LIST_FIELDS:
         if key in raw:
-            ans[key] = [i for x in as_list(raw[key]) if (i := as_int(x, 1)) is not None]
+            ans[key] = clean_related(as_list(raw[key]))
     actions = [clean_text(a, MAX_MESSAGE_BYTES) for a in as_list(raw.get('actions')) if isinstance(a, str)]
     # actions from later versions of the protocol could never be sent
     ans['actions'] = [a for a in actions if a in NUMERIC_ACTIONS or a in TEXT_ACTIONS]

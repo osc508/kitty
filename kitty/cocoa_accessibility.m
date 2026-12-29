@@ -517,13 +517,32 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     return ans;
 }
 
+// What the nodes that another one refers to say, with everything in them. Every
+// node of a tree can refer to one that holds the whole tree, so this stops at a
+// limit instead of reading all of it for each.
 - (NSString *)textOfNodes:(NSArray<NSNumber *> *)ids {
-    NSMutableArray *parts = [NSMutableArray array];
-    for (NSNumber *key in ids) {
-        NSString *text = elements[key] ? [self textOf:elements[key]->node] : nil;
-        if (text.length) [parts addObject:text];
+    static const NSUInteger max_text = 4096, max_nodes = 1000;
+    NSMutableString *ans = [NSMutableString string];
+    NSMutableArray<SemanticElement *> *todo = [NSMutableArray array];
+    for (NSNumber *key in ids.reverseObjectEnumerator) {
+        if (elements[key]) [todo addObject:elements[key]];
     }
-    return [parts componentsJoinedByString:@", "];
+    for (NSUInteger left = max_nodes; left && todo.count && ans.length < max_text; left--) {
+        NSDictionary *node = todo.lastObject->node;
+        [todo removeLastObject];
+        for (NSString *key in @[ @"label", @"value" ]) {
+            NSString *part = node[key];
+            if (!part.length || ans.length >= max_text) continue;
+            const NSUInteger room = max_text - ans.length;
+            // Cut between characters
+            if (part.length > room) part = [part substringToIndex:[part rangeOfComposedCharacterSequenceAtIndex:room].location];
+            if (!part.length) continue;
+            if (ans.length) [ans appendString:@", "];
+            [ans appendString:part];
+        }
+        [todo addObjectsFromArray:[self childrenOf:node].reverseObjectEnumerator.allObjects];
+    }
+    return ans;
 }
 
 - (NSString *)nameOf:(NSDictionary *)node {
