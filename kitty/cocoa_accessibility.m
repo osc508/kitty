@@ -1082,6 +1082,11 @@ selection_changed(
         if (!same(before[@"children"], now[@"children"])) layout_changed = true;
         if (!same(platform_label(before), platform_label(now))) NSAccessibilityPostNotification(e, NSAccessibilityTitleChangedNotification);
         if (!same(platform_value(before), platform_value(now))) NSAccessibilityPostNotification(e, NSAccessibilityValueChangedNotification);
+        // What is in a field was rejected, or isn't any more, and something started or
+        // stopped loading: kAXInvalidStatusChangedNotification and
+        // kAXElementBusyChangedNotification, which browsers post
+        if (flag(before, @"invalid") != flag(now, @"invalid")) NSAccessibilityPostNotification(e, @"AXInvalidStatusChanged");
+        if (flag(before, @"busy") != flag(now, @"busy")) NSAccessibilityPostNotification(e, @"AXElementBusyChanged");
         if (has_caret(now) && !same(before[@"sel"], now[@"sel"])) NSAccessibilityPostNotification(e, NSAccessibilitySelectedTextChangedNotification);
         if (now[@"expanded"] && !same(before[@"expanded"], now[@"expanded"])) {
             // As in browsers: this one for a button that shows or hides something,
@@ -1363,8 +1368,12 @@ selection_changed(
 // Browsers say this way which item it is of a list that is only partly there.
 // Otherwise VoiceOver counts the ones that are. They and ordinary menus also
 // say this way whether a menu item is checked.
+//
+// AppKit has no methods for the other three. There is no attribute for readonly:
+// a field is read-only if its value can't be set.
 - (NSArray *)accessibilityAttributeNames {
-    NSArray *names = [super accessibilityAttributeNames];
+    NSArray *names = [[super accessibilityAttributeNames] arrayByAddingObjectsFromArray:@[ @"AXInvalid", @"AXElementBusy" ]];
+    if (has_rows(node)) names = [names arrayByAddingObject:@"AXIsMultiSelectable"];
     if (node[@"pos"] && node[@"size"]) names = [names arrayByAddingObjectsFromArray:@[ @"AXARIAPosInSet", @"AXARIASetSize" ]];
     return menu_item_mark(node) ? [names arrayByAddingObject:(NSString *)kAXMenuItemMarkCharAttribute] : names;
 }
@@ -1375,6 +1384,9 @@ selection_changed(
         if ([attribute isEqualToString:@"AXARIASetSize"]) return node[@"size"];
     }
     if ([attribute isEqualToString:(NSString *)kAXMenuItemMarkCharAttribute]) return menu_item_mark(node);
+    if ([attribute isEqualToString:@"AXInvalid"]) return flag(node, @"invalid") ? @"true" : @"false";
+    if ([attribute isEqualToString:@"AXElementBusy"]) return @(flag(node, @"busy"));
+    if (has_rows(node) && [attribute isEqualToString:@"AXIsMultiSelectable"]) return @(flag(node, @"multiselectable"));
     return [super accessibilityAttributeValue:attribute];
 }
 
