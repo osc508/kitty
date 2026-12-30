@@ -59,6 +59,10 @@ typedef enum { LIVE_OFF, LIVE_POLITE, LIVE_ASSERTIVE } Liveness;
     // What to say about it besides what is in it, and how often that changed
     NSString *new_headers;
     unsigned header_moves;
+    // How often the focus has moved, and what live regions said as it did, until
+    // VoiceOver has begun on the focused element
+    unsigned focus_moves;
+    NSMutableDictionary<NSNumber *, NSString *> *held;
 }
 - (NSString *)newHeadersOf:(NSDictionary *)node;
 @end
@@ -410,6 +414,7 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     [last_item release];
     [cell_place release];
     [new_headers release];
+    [held release];
     [suggestion release];
     [data release];
     [super dealloc];
@@ -830,6 +835,7 @@ time_since_key(void) {
     // user types, and then the item would talk over the echo.
     const bool opens = !had_item && [self activeItemOf:focus->node];
     if (!dialog && !place && !opens && !repeats) return;
+    const unsigned moves = focus_moves;
     // VoiceOver cuts off an announcement when it starts on the element that
     // has the focus. One that comes once it has started waits its turn. After
     // 300 ms it sometimes says nothing.
@@ -853,10 +859,47 @@ time_since_key(void) {
                 [self startsSaying:text];
             }
         }
+        if (focus_moves == moves) [parts addObjectsFromArray:[self takeHeld]];
         [parts removeObject:@""];
         // VoiceOver starts on its hint for the item, which would come first.
         [self announce:[parts componentsJoinedByString:@", "] assertive:repeats];
     });
+}
+
+// Choosing something in a menu closes it, so the focus moves in the same update
+// as a status says what happened. VoiceOver would cut that off to say what has
+// the focus now, so it waits until VoiceOver has begun on that. If the focus
+// moves on before then, it waits again. It goes into one announcement with the
+// name of the place that the focus is in now, as VoiceOver only says the last of two.
+- (void)holdChangesFrom:(NSDictionary<NSNumber *, NSString *> *)old_live_text {
+    focus_moves++;
+    if (!held) held = [[NSMutableDictionary alloc] init];
+    NSDictionary<NSNumber *, NSString *> *live_text = [self liveText];
+    for (NSNumber *key in live_text) {
+        NSString *text = live_text[key];
+        if (text.length && ![text isEqual:old_live_text[key]] && liveness(elements[key]->node) == LIVE_POLITE) held[key] = text;
+    }
+}
+
+// Goes after introduceFrom:, which takes what is held along if it has something to say
+- (void)sayHeldLater {
+    if (!held.count) return;
+    const unsigned moves = focus_moves;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (trees[@(window_id)] != self || focus_moves != moves) return;
+        [self announce:[[self takeHeld] componentsJoinedByString:@", "] assertive:false];
+    });
+}
+
+// What is held and still true. Each is only said once.
+- (NSArray<NSString *> *)takeHeld {
+    NSMutableArray<NSString *> *ans = [NSMutableArray array];
+    NSDictionary<NSNumber *, NSString *> *live_text = held.count ? [self liveText] : nil;
+    for (NSNumber *key in [held.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        if ([held[key] isEqual:live_text[key]]) [ans addObject:held[key]];
+    }
+    [held removeAllObjects];
+    return ans;
 }
 
 // The headers of the column or row that a cell is in, which can be its own
@@ -1058,7 +1101,10 @@ selection_changed(
     if (item && item != old_item && !suggested && window_has_keyboard(window_id))
         NSAccessibilityPostNotification(focus, NSAccessibilitySelectedChildrenChangedNotification);
 
+    const bool moved = !is_first && focus != old_focus && window_has_keyboard(window_id);
+    if (moved) [self holdChangesFrom:old_live_text];
     [self introduceFrom:old_focus hadItem:had_item || suggested dialogs:old_dialogs place:old_place named:old_place_name];
+    if (moved) [self sayHeldLater];
     [self announceRenames];
 
     // What was already there when the program appeared is not news, unless it is an alert
@@ -1070,6 +1116,8 @@ selection_changed(
     for (NSNumber *key in [live_text.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         const bool assertive = liveness(elements[key]->node) == LIVE_ASSERTIVE;
         if (is_first ? !assertive : same(old_live_text[key], live_text[key])) continue;
+        if (moved && !assertive) continue;
+        [held removeObjectForKey:key];
         NSString *text = live_text[key];
         if (opening && text.length) {
             [self announce:[NSString stringWithFormat:@"%@, %@", opening, text] assertive:assertive];
