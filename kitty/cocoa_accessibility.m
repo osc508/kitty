@@ -97,22 +97,36 @@ is_text_field(NSDictionary *node) {
 }
 
 // Programs that show a text to read or edit, rather than a field, say where the caret is in it.
-// The word that VoiceOver itself uses for a state, in the user's language. It is in
-// English if VoiceOver has no such file, as nothing should depend on it.
+// VoiceOver's own words from one of its files, in the user's language, or nil. Nothing
+// should depend on these files: without them, the words are in English.
+static NSDictionary *
+voiceover_words(NSString *table) {
+    NSURL *url = [[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/ScreenReader.framework"] URLForResource:table withExtension:@"loctable"];
+    NSDictionary *languages = url ? [NSDictionary dictionaryWithContentsOfURL:url] : nil;
+    NSArray *names = [languages.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    NSString *language = names ? [NSBundle preferredLocalizationsFromArray:names forPreferences:NSLocale.preferredLanguages].firstObject : nil;
+    NSDictionary *found = language ? languages[language] : nil;
+    return [found isKindOfClass:[NSDictionary class]] ? found : nil;
+}
+
 static NSString *
-state_word(NSString *english) {
+word_in(NSDictionary *words, NSString *key, NSString *english) {
+    NSString *word = words[key];
+    return [word isKindOfClass:[NSString class]] ? word : english;
+}
+
+// The words that VoiceOver itself uses for a state
+static NSDictionary *
+general_words(void) {
     static NSDictionary *words = nil;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSURL *url = [[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/ScreenReader.framework"] URLForResource:@"SCRGeneral" withExtension:@"loctable"];
-        NSDictionary *languages = url ? [NSDictionary dictionaryWithContentsOfURL:url] : nil;
-        NSArray *names = [languages.allKeys sortedArrayUsingSelector:@selector(compare:)];
-        NSString *language = names ? [NSBundle preferredLocalizationsFromArray:names forPreferences:NSLocale.preferredLanguages].firstObject : nil;
-        NSDictionary *found = language ? languages[language] : nil;
-        words = [found isKindOfClass:[NSDictionary class]] ? [found retain] : nil;
-    });
-    NSString *word = words[english];
-    return [word isKindOfClass:[NSString class]] ? word : english;
+    dispatch_once(&once, ^{ words = [voiceover_words(@"SCRGeneral") retain]; });
+    return words;
+}
+
+static NSString *
+state_word(NSString *english) {
+    return word_in(general_words(), english, english);
 }
 
 // VoiceOver says by itself that a row opens or closes, but nothing for a button, not
@@ -123,6 +137,22 @@ opening_word(NSDictionary *before, NSDictionary *now) {
     if (!before[@"expanded"] || !now[@"expanded"] || flag(before, @"expanded") == flag(now, @"expanded")) return nil;
     if (is_text_field(now) || role_is(now, @"treeitem") || role_is(now, @"row")) return nil;
     return state_word(flag(now, @"expanded") ? @"expanded" : @"collapsed");
+}
+
+// The words for what is invalid or busy in a node and wasn't in the one before, if
+// there is one, or nil
+static NSString *
+problem_words(NSDictionary *before, NSDictionary *now) {
+    static NSString *invalid = nil, *busy = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        invalid = [word_in(general_words(), @"invalidStatusGeneral", @"invalid data") retain];
+        busy = [word_in(voiceover_words(@"SCRBusyIndicator"), @"busy", @"busy") retain];
+    });
+    NSMutableArray<NSString *> *words = [NSMutableArray array];
+    if (flag(now, @"invalid") && !flag(before, @"invalid")) [words addObject:invalid];
+    if (flag(now, @"busy") && !flag(before, @"busy")) [words addObject:busy];
+    return words.count ? [words componentsJoinedByString:@", "] : nil;
 }
 
 static bool
@@ -1134,6 +1164,11 @@ selection_changed(
     // Of two announcements at once, VoiceOver only says the last. So what the focused
     // control did goes into the same one as what the program says.
     NSString *opening = focus && focus == old_focus ? opening_word(old_nodes[focus->node[@"id"]], focus->node) : nil;
+    // VoiceOver says nothing by itself when the focused element becomes invalid or busy.
+    if (focus && focus == old_focus && old_nodes[focus->node[@"id"]]) {
+        NSString *words = problem_words(old_nodes[focus->node[@"id"]], focus->node);
+        if (words) opening = opening ? [NSString stringWithFormat:@"%@, %@", opening, words] : words;
+    }
     for (NSNumber *key in [live_text.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         const bool assertive = liveness(elements[key]->node) == LIVE_ASSERTIVE;
         if (is_first ? !assertive : same(old_live_text[key], live_text[key])) continue;
@@ -1353,7 +1388,8 @@ selection_changed(
     NSMutableArray<AXCustomContent *> *ans = [NSMutableArray array];
     if ([self isMenuItem]) return ans;
     NSString *headers = [tree newHeadersOf:node], *description = [self descriptionText], *place = [self placeInBranch];
-    for (NSString *text in @[ headers ? headers : @"", description ? description : @"", place ? place : @"" ]) {
+    NSString *states = problem_words(nil, node);
+    for (NSString *text in @[ headers ? headers : @"", states ? states : @"", description ? description : @"", place ? place : @"" ]) {
         if (!text.length) continue;
         AXCustomContent *content = [AXCustomContent customContentWithLabel:@"" value:text];
         content.importance = AXCustomContentImportanceHigh;
