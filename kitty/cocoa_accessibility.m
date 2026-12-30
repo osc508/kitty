@@ -295,6 +295,22 @@ platform_text(NSDictionary *node) {
     return value ? value : (reads_value(node) ? (NSString *)node[@"label"] : nil);
 }
 
+// 7 rather than 7.0, and 0.3 rather than 0.30000000000000004
+static NSString *
+plain_number(NSNumber *num) {
+    static NSNumberFormatter *f = nil;
+    if (!f) {
+        f = [[NSNumberFormatter alloc] init];
+        f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        f.numberStyle = NSNumberFormatterDecimalStyle;
+        f.usesGroupingSeparator = NO;
+        f.usesSignificantDigits = YES;
+        f.minimumSignificantDigits = 1;
+        f.maximumSignificantDigits = 15;
+    }
+    return [f stringFromNumber:num];
+}
+
 static id
 platform_value(NSDictionary *node) {
     id checked = node[@"checked"];
@@ -1414,9 +1430,15 @@ selection_changed(
     return node[@"max"];
 }
 
-// How a number should be read out, such as "3 of 10 files"
+// How a number should be read out, such as "3 of 10 files". Without this,
+// VoiceOver turns a number with a minimum and a maximum into a percentage: 7 out
+// of 0 to 23 is "30.4 %". That is right for progress, but whoever sets a number
+// has to hear the number.
 - (NSString *)accessibilityValueDescription {
-    return node[@"num"] ? node[@"value"] : nil;
+    NSNumber *num = node[@"num"];
+    if (!num) return nil;
+    if (node[@"value"]) return node[@"value"];
+    return role_is(node, @"spinbutton") || role_is(node, @"slider") ? plain_number(num) : nil;
 }
 // }}}
 
