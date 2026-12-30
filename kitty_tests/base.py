@@ -105,6 +105,9 @@ class Callbacks:
         if self.pty is not None:
             self.pty.reset_termios_state()
 
+    def on_alternate_screen_exit(self) -> None:
+        pass
+
     def color_control(self, code, data) -> None:
         from kitty.fast_data_types import base64_decode
         from kitty.window import color_control

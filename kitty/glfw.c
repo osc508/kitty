@@ -2587,6 +2587,7 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
         cocoa_set_activation_policy(OPT(macos_hide_from_tasks) || lsc != NULL);
         glfwSetApplicationShouldHandleReopen(on_application_reopen);
         glfwSetApplicationWillFinishLaunching(cocoa_application_lifecycle_event);
+        glfwSetCocoaAccessibilityCallback(cocoa_accessibility_query);
 #endif
     }
     if (OPT(hide_window_decorations) & 1) glfwWindowHint(GLFW_DECORATED, false);

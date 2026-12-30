@@ -693,6 +693,30 @@ The status is shown in the tab bar via the :code:`tab.program_status` field of
 :code:`on_program_status_change`.
 
 
+.. _semantic_trees:
+
+Describing the interface of a program to screen readers
+-------------------------------------------------------------
+
+.. versionadded:: 1.0.0
+
+On macOS, kitty supports the `Semantic Tree Protocol (OSC 508)
+<https://osc508.github.io/spec/>`__, draft 0.3.12, with which a program describes
+its interface as a tree of controls. The tree takes the place of the text of the
+window for VoiceOver and other assistive technology. Programs are only asked for
+trees while VoiceOver is on, or after something else has asked the system what
+is in a kitty window. On other platforms, and when :opt:`semantic_trees` is
+turned off, kitty reports that it does not support the protocol.
+
+* A tree is dropped when the program ends its session, the terminal is reset,
+  the program leaves the alternate screen it started the session on, a command
+  finishes or a new shell prompt starts (needs :ref:`shell_integration`), or a
+  different process group comes to the foreground.
+
+* When several kitty windows are visible in an OS window, all their trees are
+  present and the focus is in that of the active window.
+
+
 .. _glyph_protocol:
 
 Glyphs registered by programs

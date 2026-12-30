@@ -482,6 +482,9 @@ load_glfw(const char* path) {
     *(void **) (&glfwGetCocoaKeyEquivalent_impl) = dlsym(handle, "glfwGetCocoaKeyEquivalent");
     if (glfwGetCocoaKeyEquivalent_impl == NULL) dlerror(); // clear error indicator
 
+    *(void **) (&glfwSetCocoaAccessibilityCallback_impl) = dlsym(handle, "glfwSetCocoaAccessibilityCallback");
+    if (glfwSetCocoaAccessibilityCallback_impl == NULL) dlerror(); // clear error indicator
+
     *(void **) (&glfwCocoaRequestRenderFrame_impl) = dlsym(handle, "glfwCocoaRequestRenderFrame");
     if (glfwCocoaRequestRenderFrame_impl == NULL) dlerror(); // clear error indicator
 

@@ -427,6 +427,8 @@ typedef struct {
             unsigned history_row_region;
         } smooth_scroll;
     } paused_rendering;
+    // Whether there are OSC 508 messages to apply once the paused frame is shown
+    bool semantic_tree_messages_held;
     SmoothScroll smooth_scroll;
     // The smooth scroll regions as rendered in the current frame
     SmoothScrollRender smooth_scroll_render;
@@ -565,6 +567,7 @@ void screen_handle_kitty_dcs(Screen *, const char *callback_name, PyObject *cmd)
 void set_title(Screen *self, PyObject *);
 void osc_context(Screen *self, PyObject *ctx);
 void program_status_report(Screen *self, PyObject *data);
+void semantic_tree_message(Screen *self, PyObject *data);
 void activation_token_request(Screen *self, PyObject *data);
 void open_url_request(Screen *self, PyObject *data);
 void desktop_notify(Screen *self, unsigned int, PyObject *);

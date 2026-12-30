@@ -3602,6 +3602,15 @@ class Boss:
             if get_options().copy_on_select:
                 self.copy_text_to_buffer(text, get_options().copy_on_select, source_window_id)
 
+    def set_semantic_trees_wanted(self, wanted: bool) -> None:
+        now = monotonic()
+        for w in self.all_windows:
+            w.semantic_tree.set_wanted(wanted, now)
+
+    def perform_semantic_tree_action(self, window_id: int, node_id: int, action: str, data: str) -> bool:
+        w = self.window_id_map.get(window_id)
+        return w is not None and not w.destroyed and w.semantic_tree.act(node_id, action, json.loads(data) if data else None)
+
     def get_active_selection(self) -> str | None:
         w = self.active_window
         if w is not None and not w.destroyed:

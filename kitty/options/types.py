@@ -463,6 +463,7 @@ option_names = (
     'select_by_word_characters_forward',
     'selection_background',
     'selection_foreground',
+    'semantic_trees',
     'shell',
     'shell_integration',
     'show_hyperlink_targets',
@@ -683,6 +684,7 @@ class Options:
     select_by_word_characters_forward: str = ''
     selection_background: kitty.fast_data_types.Color | None = Color(255, 250, 205)
     selection_foreground: kitty.fast_data_types.Color | None = Color(0, 0, 0)
+    semantic_trees: bool = True
     shell: str = '.'
     shell_integration: frozenset[str] = frozenset({'enabled'})
     show_hyperlink_targets: typing.Literal['never', 'always', 'Ctrl', 'Shift', 'Super', 'Alt'] = 'never'

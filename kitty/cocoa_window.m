@@ -1891,6 +1891,7 @@ init_cocoa(PyObject *module) {
     COCOA_GUARD_BEGIN;
     cocoa_clear_global_shortcuts();
     if (PyModule_AddFunctions(module, module_methods) != 0) return false;
+    if (!init_cocoa_accessibility(module)) return false;
     register_at_exit_cleanup_func(COCOA_CLEANUP_FUNC, cleanup);
     [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidBecomeActiveNotification
                                                       object:nil

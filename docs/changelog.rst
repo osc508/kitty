@@ -194,6 +194,10 @@ Detailed list of changes
     user, identified by the serials of events, which the keyboard protocol can now
     also :ref:`report <report_serials>`
 
+  - macOS: The :ref:`Semantic Tree Protocol <semantic_trees>` (OSC 508), with
+    which programs describe their interface to VoiceOver and other assistive
+    technology, see :opt:`semantic_trees`
+
   - :doc:`DnD protocol </dnd-protocol>`: Report the action the drop target
     actually performed when a drag finishes, so that programs only delete
     moved data once the target confirms the move (:iss:`11023`), and indicate
