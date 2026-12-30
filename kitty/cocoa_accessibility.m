@@ -274,6 +274,16 @@ platform_label(NSDictionary *node) {
     return !node[@"value"] && reads_value(node) ? nil : (NSString *)node[@"label"];
 }
 
+// The character that a menu shows beside an item that can be checked, which is
+// empty beside one that isn't. VoiceOver does not read a menu item's value.
+static NSString *
+menu_item_mark(NSDictionary *node) {
+    id checked = node[@"checked"];
+    if (!checked || ![node[@"role"] hasPrefix:@"menuitem"]) return nil;
+    if ([checked isKindOfClass:[NSString class]]) return @"-";
+    return [checked boolValue] ? @"\u2713" : @"";
+}
+
 static NSString *
 platform_text(NSDictionary *node) {
     if (flag(node, @"protected")) return nil;
@@ -1303,10 +1313,12 @@ selection_changed(
 }
 
 // Browsers say this way which item it is of a list that is only partly there.
-// Otherwise VoiceOver counts the ones that are.
+// Otherwise VoiceOver counts the ones that are. They and ordinary menus also
+// say this way whether a menu item is checked.
 - (NSArray *)accessibilityAttributeNames {
     NSArray *names = [super accessibilityAttributeNames];
-    return node[@"pos"] && node[@"size"] ? [names arrayByAddingObjectsFromArray:@[ @"AXARIAPosInSet", @"AXARIASetSize" ]] : names;
+    if (node[@"pos"] && node[@"size"]) names = [names arrayByAddingObjectsFromArray:@[ @"AXARIAPosInSet", @"AXARIASetSize" ]];
+    return menu_item_mark(node) ? [names arrayByAddingObject:(NSString *)kAXMenuItemMarkCharAttribute] : names;
 }
 
 - (id)accessibilityAttributeValue:(NSAccessibilityAttributeName)attribute {
@@ -1314,6 +1326,7 @@ selection_changed(
         if ([attribute isEqualToString:@"AXARIAPosInSet"]) return node[@"pos"];
         if ([attribute isEqualToString:@"AXARIASetSize"]) return node[@"size"];
     }
+    if ([attribute isEqualToString:(NSString *)kAXMenuItemMarkCharAttribute]) return menu_item_mark(node);
     return [super accessibilityAttributeValue:attribute];
 }
 
