@@ -93,6 +93,34 @@ is_text_field(NSDictionary *node) {
 }
 
 // Programs that show a text to read or edit, rather than a field, say where the caret is in it.
+// The word that VoiceOver itself uses for a state, in the user's language. It is in
+// English if VoiceOver has no such file, as nothing should depend on it.
+static NSString *
+state_word(NSString *english) {
+    static NSDictionary *words = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSURL *url = [[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/ScreenReader.framework"] URLForResource:@"SCRGeneral" withExtension:@"loctable"];
+        NSDictionary *languages = url ? [NSDictionary dictionaryWithContentsOfURL:url] : nil;
+        NSArray *names = [languages.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        NSString *language = names ? [NSBundle preferredLocalizationsFromArray:names forPreferences:NSLocale.preferredLanguages].firstObject : nil;
+        NSDictionary *found = language ? languages[language] : nil;
+        words = [found isKindOfClass:[NSDictionary class]] ? [found retain] : nil;
+    });
+    NSString *word = words[english];
+    return [word isKindOfClass:[NSString class]] ? word : english;
+}
+
+// VoiceOver says by itself that a row opens or closes, but nothing for a button, not
+// even with the notification that it gets from browsers. In a text field with a list,
+// this would talk over what the user types.
+static NSString *
+opening_word(NSDictionary *before, NSDictionary *now) {
+    if (!before[@"expanded"] || !now[@"expanded"] || flag(before, @"expanded") == flag(now, @"expanded")) return nil;
+    if (is_text_field(now) || role_is(now, @"treeitem") || role_is(now, @"row")) return nil;
+    return state_word(flag(now, @"expanded") ? @"expanded" : @"collapsed");
+}
+
 static bool
 has_caret(NSDictionary *node) {
     return is_text_field(node) || (node[@"sel"] && (role_is(node, @"document") || role_is(node, @"code") || role_is(node, @"log")));
@@ -1002,9 +1030,14 @@ selection_changed(
         if (!same(platform_label(before), platform_label(now))) NSAccessibilityPostNotification(e, NSAccessibilityTitleChangedNotification);
         if (!same(platform_value(before), platform_value(now))) NSAccessibilityPostNotification(e, NSAccessibilityValueChangedNotification);
         if (has_caret(now) && !same(before[@"sel"], now[@"sel"])) NSAccessibilityPostNotification(e, NSAccessibilitySelectedTextChangedNotification);
-        if (now[@"expanded"] && !same(before[@"expanded"], now[@"expanded"]) && (role_is(now, @"treeitem") || role_is(now, @"row")))
-            NSAccessibilityPostNotification(
-                e, flag(now, @"expanded") ? NSAccessibilityRowExpandedNotification : NSAccessibilityRowCollapsedNotification);
+        if (now[@"expanded"] && !same(before[@"expanded"], now[@"expanded"])) {
+            // As in browsers: this one for a button that shows or hides something,
+            // and others for rows
+            NSString *change = @"AXExpandedChanged"; // kAXExpandedChangedNotification
+            if (role_is(now, @"treeitem") || role_is(now, @"row"))
+                change = flag(now, @"expanded") ? NSAccessibilityRowExpandedNotification : NSAccessibilityRowCollapsedNotification;
+            NSAccessibilityPostNotification(e, change);
+        }
         if (selection_changed(before, old_nodes, now, nodes, suggested)) report_selection(e);
     }
 
@@ -1021,10 +1054,18 @@ selection_changed(
     // What was already there when the program appeared is not news, unless it is an alert
     NSDictionary<NSNumber *, NSString *> *live_text = [self liveText];
     const bool ticked = focus && focus == old_focus && !same(old_nodes[focus->node[@"id"]][@"checked"], focus->node[@"checked"]);
+    // Of two announcements at once, VoiceOver only says the last. So what the focused
+    // control did goes into the same one as what the program says.
+    NSString *opening = focus && focus == old_focus ? opening_word(old_nodes[focus->node[@"id"]], focus->node) : nil;
     for (NSNumber *key in [live_text.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         const bool assertive = liveness(elements[key]->node) == LIVE_ASSERTIVE;
         if (is_first ? !assertive : same(old_live_text[key], live_text[key])) continue;
         NSString *text = live_text[key];
+        if (opening && text.length) {
+            [self announce:[NSString stringWithFormat:@"%@, %@", opening, text] assertive:assertive];
+            opening = nil;
+            continue;
+        }
         if (!ticked || assertive) {
             [self announce:text assertive:assertive];
             continue;
@@ -1035,6 +1076,7 @@ selection_changed(
             if (trees[@(window_id)] == self && same([self liveText][key], text)) [self announce:text assertive:false];
         });
     }
+    if (opening) [self announce:opening assertive:false];
     return layout_changed;
 }
 // }}}
