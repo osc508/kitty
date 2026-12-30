@@ -95,6 +95,11 @@ has_rows(NSDictionary *node) {
 }
 
 static bool
+is_row_group(NSDictionary *node) {
+    return role_is(node, @"group") || role_is(node, @"rowgroup");
+}
+
+static bool
 is_table(NSDictionary *node) {
     return role_is(node, @"table") || role_is(node, @"grid");
 }
@@ -808,8 +813,17 @@ time_since_key(void) {
 static NSArray *
 selected_children(NSDictionary *node, NSDictionary<NSNumber *, NSDictionary *> *nodes) {
     NSMutableArray *ans = [NSMutableArray array];
-    for (NSNumber *child in node[@"children"]) {
-        if (flag(nodes[child], @"selected")) [ans addObject:child];
+    // An outline has all of its rows, also the ones inside other rows
+    if (role_is(node, @"treeitem")) return ans;
+    NSMutableArray<NSNumber *> *todo = [NSMutableArray arrayWithArray:node[@"children"] ? node[@"children"] : @[]];
+    NSMutableSet<NSNumber *> *seen = [NSMutableSet set];
+    for (NSUInteger i = 0; i < todo.count; i++) {
+        NSNumber *key = todo[i];
+        NSDictionary *child = nodes[key];
+        if (!child || [seen containsObject:key]) continue;
+        [seen addObject:key];
+        if (flag(child, @"selected")) [ans addObject:key];
+        if (role_is(node, @"tree") && (role_is(child, @"treeitem") || is_row_group(child)) && child[@"children"]) [todo addObjectsFromArray:child[@"children"]];
     }
     return ans;
 }
@@ -1005,17 +1019,72 @@ selection_changed(
     return NSAccessibilityRoleDescription([self accessibilityRole], [self accessibilitySubrole]);
 }
 
+// The parent in the tree that the program sent
+- (SemanticElement *)sentParent {
+    return !tree || [self isRoot] ? nil : tree->elements[@(parent_id)];
+}
+
+// Whether this is a row of an outline, or a group in one
+- (bool)isInBranch {
+    SemanticElement *e = self;
+    while (e && is_row_group(e->node) && ![e isRoot]) e = [e sentParent];
+    return e && role_is(e->node, @"treeitem");
+}
+
+// The rows of an outline that this one is inside of, innermost first
+- (NSArray<SemanticElement *> *)rowsOutside {
+    NSMutableArray *ans = [NSMutableArray array];
+    if (!role_is(node, @"treeitem")) return ans;
+    for (SemanticElement *e = [self sentParent]; e && [e isInBranch]; e = [e sentParent]) {
+        if (role_is(e->node, @"treeitem")) [ans addObject:e];
+    }
+    return ans;
+}
+
+// The rows inside a row of an outline, at any depth. They may be in a group.
+- (NSArray<SemanticElement *> *)branch {
+    NSMutableArray *ans = [NSMutableArray array];
+    for (SemanticElement *e in [self childElements]) {
+        const bool is_row = role_is(e->node, @"treeitem");
+        if (is_row) [ans addObject:e];
+        if (is_row || is_row_group(e->node)) [ans addObjectsFromArray:[e branch]];
+    }
+    return ans;
+}
+
+// A group that is only there to hold rows of an outline has nothing left in it
+- (bool)isOnlyBranch {
+    NSArray<SemanticElement *> *children = is_row_group(node) ? [self childElements] : @[];
+    for (SemanticElement *e in children) {
+        if (!role_is(e->node, @"treeitem") && ![e isOnlyBranch]) return false;
+    }
+    return children.count > 0;
+}
+
+// What is inside, with every row of an outline directly in the outline, as in
+// the platform's own outlines and in a tree that is sent as a flat list.
+// VoiceOver does not say that a row opens or closes if it is inside another row.
 - (NSArray *)accessibilityChildren {
-    return [self childElements];
+    const bool in_branch = [self isInBranch];
+    NSMutableArray *ans = [NSMutableArray array];
+    for (SemanticElement *e in [self childElements]) {
+        const bool is_row = role_is(e->node, @"treeitem");
+        if (in_branch && (is_row || [e isOnlyBranch])) continue;
+        [ans addObject:e];
+        if (is_row) [ans addObjectsFromArray:[e branch]];
+    }
+    return ans;
 }
 
 - (NSArray *)accessibilityVisibleChildren {
-    return [self childElements];
+    return [self accessibilityChildren];
 }
 
 - (id)accessibilityParent {
     if (!tree) return nil;
-    return [self isRoot] ? (id)view_for(tree->window_id) : (id)tree->elements[@(parent_id)];
+    SemanticElement *outermost = [self rowsOutside].lastObject;
+    if (!outermost) outermost = self;
+    return [outermost isRoot] ? (id)view_for(tree->window_id) : (id)[outermost sentParent];
 }
 
 - (id)accessibilityWindow {
@@ -1064,11 +1133,31 @@ selection_changed(
 // help of an element seconds later, or never if the user goes on before that.
 // In menus it reads neither at once, so there it is in the label.
 - (NSArray<AXCustomContent *> *)accessibilityCustomContent {
-    NSString *description = [self isMenuItem] ? nil : [self descriptionText];
-    if (!description.length) return @[];
-    AXCustomContent *content = [AXCustomContent customContentWithLabel:@"" value:description];
-    content.importance = AXCustomContentImportanceHigh;
-    return @[ content ];
+    NSMutableArray<AXCustomContent *> *ans = [NSMutableArray array];
+    if ([self isMenuItem]) return ans;
+    NSString *description = [self descriptionText], *place = [self placeInBranch];
+    for (NSString *text in @[ description ? description : @"", place ? place : @"" ]) {
+        if (!text.length) continue;
+        AXCustomContent *content = [AXCustomContent customContentWithLabel:@"" value:text];
+        content.importance = AXCustomContentImportanceHigh;
+        [ans addObject:content];
+    }
+    return ans;
+}
+
+// VoiceOver says which item it is of a list, but not which row of an outline,
+// not even if it is told with the attributes below
+- (NSString *)placeInBranch {
+    NSUInteger i = 0;
+    NSArray<SemanticElement *> *rows = role_is(node, @"treeitem") ? [self rowsAround:&i] : nil;
+    if (!rows) return nil;
+    if (node[@"pos"] && node[@"size"]) return [NSString stringWithFormat:@"%@ of %@", node[@"pos"], node[@"size"]];
+    // The rows next to it, up to the ones that are less deep
+    const NSInteger level = [self level];
+    NSUInteger before = 0, after = 0;
+    for (NSUInteger x = i; x-- > 0 && [rows[x] level] >= level;) before += [rows[x] level] == level;
+    for (NSUInteger x = i + 1; x < rows.count && [rows[x] level] >= level; x++) after += [rows[x] level] == level;
+    return [NSString stringWithFormat:@"%lu of %lu", (unsigned long)before + 1, (unsigned long)(before + 1 + after)];
 }
 
 - (void)setAccessibilityCustomContent:(NSArray<AXCustomContent *> *)content {
@@ -1163,7 +1252,7 @@ selection_changed(
 
 // Programs count from one and the platform from zero
 - (NSInteger)accessibilityDisclosureLevel {
-    return MAX([node[@"level"] integerValue] - 1, 0);
+    return MAX([self level] - 1, 0);
 }
 
 - (BOOL)isAccessibilityFocused {
@@ -1202,7 +1291,7 @@ selection_changed(
 // The row's place among the others of its tree. Programs may nest rows, or list
 // them all and say how deep each one is.
 - (NSArray<SemanticElement *> *)rowsAround:(NSUInteger *)index {
-    if (!node[@"level"] || !tree || [self isRoot]) return nil;
+    if ((!node[@"level"] && !role_is(node, @"treeitem")) || !tree || [self isRoot]) return nil;
     SemanticElement *e = tree->elements[@(parent_id)];
     while (e && !has_rows(e->node)) e = [e isRoot] ? nil : tree->elements[@(e->parent_id)];
     NSArray *rows = [e rowElements];
@@ -1210,9 +1299,9 @@ selection_changed(
     return *index == NSNotFound ? nil : rows;
 }
 
-static NSInteger
-level_of(NSDictionary *node) {
-    return node[@"level"] ? [node[@"level"] integerValue] : 1;
+// A program that nests its rows does not have to say how deep they are
+- (NSInteger)level {
+    return node[@"level"] ? [node[@"level"] integerValue] : (NSInteger)[self rowsOutside].count + 1;
 }
 
 // Without these, VoiceOver says that an open folder has 0 items
@@ -1220,10 +1309,10 @@ level_of(NSDictionary *node) {
     NSUInteger i = 0;
     NSArray<SemanticElement *> *rows = [self rowsAround:&i];
     if (!rows) return nil;
-    const NSInteger level = level_of(node);
+    const NSInteger level = [self level];
     NSMutableArray *ans = [NSMutableArray array];
-    while (++i < rows.count && level_of(rows[i]->node) > level) {
-        if (level_of(rows[i]->node) == level + 1) [ans addObject:rows[i]];
+    while (++i < rows.count && [rows[i] level] > level) {
+        if ([rows[i] level] == level + 1) [ans addObject:rows[i]];
     }
     return ans;
 }
@@ -1232,7 +1321,7 @@ level_of(NSDictionary *node) {
     NSUInteger i = 0;
     NSArray<SemanticElement *> *rows = [self rowsAround:&i];
     while (rows && i-- > 0) {
-        if (level_of(rows[i]->node) < level_of(node)) return rows[i];
+        if ([rows[i] level] < [self level]) return rows[i];
     }
     return nil;
 }
@@ -1257,9 +1346,13 @@ level_of(NSDictionary *node) {
 
 - (NSInteger)accessibilityIndex {
     if (node[@"row"]) return [node[@"row"] integerValue];
+    NSUInteger i = 0;
+    // VoiceOver says this number when a row opens or closes. The position is
+    // only among the rows of the same folder.
+    if (role_is(node, @"treeitem") && [self rowsAround:&i]) return (NSInteger)i;
     if ([node[@"pos"] integerValue] > 0) return [node[@"pos"] integerValue] - 1;
     if (!tree || [self isRoot]) return 0;
-    NSUInteger i = [[tree->elements[@(parent_id)] childElements] indexOfObjectIdenticalTo:self];
+    i = [[tree->elements[@(parent_id)] childElements] indexOfObjectIdenticalTo:self];
     return i == NSNotFound ? 0 : (NSInteger)i;
 }
 
