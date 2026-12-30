@@ -184,6 +184,66 @@ class TestSemanticTree(BaseTest):
             s.poll(100 * i + BAD_TREE_RETRY)
             self.ae(self.take(), [RESYNC] if i < BAD_TREE_TRIES else [])
 
+    def test_semantic_tree_tables(self):
+        def tables(*nodes):
+            s = self.session()
+            self.assertTrue(s.handle_escape_code(body(full(*nodes)), 0))
+            ans = json.loads(s.as_json())
+            return ans['tables'], {x['id']: (x['table'], *x['place']) for x in ans['nodes'] if 'place' in x}
+
+        # cells are where the program says or else where they are in the tree
+        for given in (True, False):
+
+            def cell(node_id, role, row, col):
+                return node(node_id, role, **({'row': row, 'col': col} if given else {}))
+
+            t, places = tables(
+                node(1, 'grid', children=[10, 20, 30]),
+                node(10, 'row', children=[11, 12]),
+                cell(11, 'columnheader', 0, 0),
+                cell(12, 'columnheader', 0, 1),
+                node(20, 'row', children=[21, 22]),
+                cell(21, 'rowheader', 1, 0),
+                cell(22, 'gridcell', 1, 1),
+                node(30, 'row', children=[31, 32]),
+                cell(31, 'rowheader', 2, 0),
+                cell(32, 'gridcell', 2, 1),
+            )
+            self.ae(places, {11: (1, 0, 0), 12: (1, 0, 1), 21: (1, 1, 0), 22: (1, 1, 1), 31: (1, 2, 0), 32: (1, 2, 1)})
+            self.ae(t, {'1': {'cells': [11, 12, 21, 22, 31, 32], 'column_headers': {'0': [11], '1': [12]}, 'row_headers': {'1': [21], '2': [31]}}})
+
+        # a long table that has scrolled, two rows of headers in a group, one of them hidden, and a table in a cell
+        nodes = (
+            node(2, 'rowgroup', children=[10, 20]),
+            node(10, 'row', children=[11, 12]),
+            node(11, 'columnheader'),
+            node(12, 'columnheader'),
+            node(20, 'row', children=[21, 22]),
+            node(21, 'columnheader', hidden=True),
+            node(22, 'columnheader', col=1),
+            node(30, 'row', children=[31, 32], row=900),
+            node(31, 'cell'),
+            node(32, 'cell', children=[40]),
+            node(40, 'table', children=[41]),
+            node(41, 'row', children=[42]),
+            node(42, 'cell'),
+        )
+        t, places = tables(node(1, 'table', rows=50001, children=[2, 30]), *nodes)
+        self.ae(t['1']['column_headers'], {'0': [11], '1': [12, 22]})
+        self.ae((places[31], places[32], places[42]), ((1, 900, 0), (1, 900, 1), (40, 0, 0)))
+        self.ae(t['40'], {'cells': [42], 'column_headers': {}, 'row_headers': {}})
+        self.assertNotIn(21, places)
+        # the header row was not sent
+        t, places = tables(node(1, 'table', rows=50001, children=[30]), *nodes)
+        self.ae((t['1']['column_headers'], places[32]), ({}, (1, 900, 1)))
+
+        # the nodes themselves stay as they were sent
+        s = self.session()
+        s.handle_escape_code(body(full(node(1, 'grid', children=[2]), node(2, 'row', children=[3]), node(3, 'gridcell'))), 0)
+        s.as_json()
+        self.assertNotIn('place', s.tree.nodes[3])
+        self.ae(tables(node(1, 'group')), ({}, {}))
+
     def test_semantic_tree_validation(self):
         def check(update, reason=''):
             s = self.session()

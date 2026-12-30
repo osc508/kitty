@@ -83,6 +83,8 @@ BOOL_FIELDS = (
 NUMBER_FIELDS = 'num', 'min', 'max', 'step'
 COUNT_FIELDS = {'pos': 1, 'size': 0, 'level': 1, 'rows': 0, 'cols': 0, 'row': 0, 'col': 0}  # and the least they can be
 ID_LIST_FIELDS = 'labelled_by', 'described_by', 'controls'
+TABLE_ROLES = frozenset(('table', 'grid'))
+CELL_ROLES = frozenset(('cell', 'gridcell', 'columnheader', 'rowheader'))
 MULTILINE_ROLES = frozenset(('document', 'code', 'log'))
 
 key_pat = re.compile(r'[a-z]+')
@@ -337,6 +339,58 @@ def apply_update(old: Tree | None, update: dict[str, Any]) -> Tree:
     if len(reachable) > MAX_NODES:
         raise InvalidUpdate('too many nodes')
     return Tree(name, seq, root, focus if focus in reachable else root, presentation, region, reachable)
+
+
+def places_in_table(nodes: dict[int, Node], table_id: int) -> dict[int, tuple[int, int]]:
+    """
+    The row and column of every cell in a table, from 0, in the order of the tree. Programs say where cells are with row and
+    col. Where they do not, a cell comes after the one before it. The protocol has no cells that span several of them.
+    """
+    ans: dict[int, tuple[int, int]] = {}
+    next_row = 0
+
+    def shown(node: Node) -> list[Node]:
+        return [child for x in node['children'] if not (child := nodes[x]).get('hidden')]
+
+    def cells_in(node: Node) -> list[Node]:
+        found = []
+        for child in shown(node):
+            if child['role'] in CELL_ROLES:
+                found.append(child)
+            elif child['role'] in ('group', 'generic'):
+                found.extend(cells_in(child))
+        return found
+
+    def add_rows(node: Node) -> None:
+        # What is inside a cell, such as another table, is not part of this one
+        nonlocal next_row
+        for child in shown(node):
+            if child['role'] == 'row':
+                cells = cells_in(child)
+                row = next((x['row'] for x in (child, *cells) if 'row' in x), next_row)
+                next_row = row + 1
+                next_col = 0
+                for cell in cells:
+                    col = cell.get('col', next_col)
+                    next_col = col + 1
+                    ans[cell['id']] = cell.get('row', row), col
+            elif child['role'] in ('rowgroup', 'group', 'generic'):
+                add_rows(child)
+
+    add_rows(nodes[table_id])
+    return ans
+
+
+def table_headers(nodes: dict[int, Node], places: dict[int, tuple[int, int]]) -> dict[str, Any]:
+    "The headers of every column and row that has some. Every cell can have many, so this does not list them for each"
+    ans: dict[str, Any] = {'cells': list(places), 'column_headers': {}, 'row_headers': {}}
+    for node_id, (row, col) in places.items():
+        role = nodes[node_id]['role']
+        if role == 'columnheader':
+            ans['column_headers'].setdefault(col, []).append(node_id)
+        elif role == 'rowheader':
+            ans['row_headers'].setdefault(row, []).append(node_id)
+    return ans
 
 
 def new_key() -> str:
@@ -662,6 +716,13 @@ class SemanticTree:
         t = self.tree
         if t is None:
             return b''
+        nodes, tables = dict(t.nodes), {}
+        for table_id, table in t.nodes.items():
+            if table['role'] in TABLE_ROLES:
+                places = places_in_table(t.nodes, table_id)
+                tables[table_id] = table_headers(t.nodes, places)
+                for node_id, place in places.items():
+                    nodes[node_id] = {**t.nodes[node_id], 'table': table_id, 'place': place}
         return json.dumps(
             {
                 'name': t.name,
@@ -671,7 +732,8 @@ class SemanticTree:
                 'region': t.region or {},
                 'numeric_actions': self.numeric_actions,
                 'text_actions': self.text_actions,
-                'nodes': list(t.nodes.values()),
+                'tables': tables,
+                'nodes': list(nodes.values()),
             }
         ).encode('utf-8')
 

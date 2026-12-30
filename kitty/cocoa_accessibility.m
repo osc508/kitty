@@ -95,6 +95,11 @@ has_rows(NSDictionary *node) {
 }
 
 static bool
+is_table(NSDictionary *node) {
+    return role_is(node, @"table") || role_is(node, @"grid");
+}
+
+static bool
 is_dialog(NSDictionary *node) {
     return role_is(node, @"dialog") || role_is(node, @"alertdialog");
 }
@@ -414,7 +419,14 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     for (SemanticElement *child in [self childrenOf:node]) {
         if (child->node[@"bounds"]) ans = NSUnionRect(ans, [self localFrameOf:child->node]);
     }
-    return NSIsEmptyRect(ans) ? all : ans;
+    if (!NSIsEmptyRect(ans)) return ans;
+    // Nothing in it says where it is, but what's around it may, such as the row of a table's cell
+    SemanticElement *root = [self root];
+    for (SemanticElement *e = elements[node[@"id"]]; e && e != root;) {
+        e = elements[@(e->parent_id)];
+        if (e && e->node[@"bounds"]) return [self localFrameOf:e->node];
+    }
+    return all;
 }
 
 // The part of the screen a node covers
@@ -1251,12 +1263,47 @@ level_of(NSDictionary *node) {
     return i == NSNotFound ? 0 : (NSInteger)i;
 }
 
+// semantic_tree.py says where the cells of a table are, also those that the
+// program gave no row or column
 - (NSRange)accessibilityRowIndexRange {
-    return NSMakeRange([node[@"row"] unsignedIntegerValue], 1);
+    NSNumber *row = node[@"place"] ? node[@"place"][0] : node[@"row"];
+    return NSMakeRange(row.unsignedIntegerValue, 1);
 }
 
 - (NSRange)accessibilityColumnIndexRange {
-    return NSMakeRange([node[@"col"] unsignedIntegerValue], 1);
+    NSNumber *col = node[@"place"] ? node[@"place"][1] : node[@"col"];
+    return NSMakeRange(col.unsignedIntegerValue, 1);
+}
+
+// Browsers give the headers to a table and to each of its cells, and VoiceOver
+// says those of a cell when the user gets to another column or row. A header is
+// not its own.
+- (NSArray<SemanticElement *> *)headers:(NSString *)kind for:(NSString *)role at:(NSUInteger)axis {
+    NSMutableArray *ans = [NSMutableArray array];
+    if (!tree || role_is(node, role)) return ans;
+    NSDictionary *table = tree->data[@"tables"][[(is_table(node) ? node[@"id"] : node[@"table"]) stringValue]];
+    for (NSNumber *key in is_table(node) ? table[@"cells"] : table[kind][[node[@"place"][axis] stringValue]]) {
+        SemanticElement *e = tree->elements[key];
+        if (e && role_is(e->node, role)) [ans addObject:e];
+    }
+    return ans;
+}
+
+- (NSArray *)accessibilityColumnHeaderUIElements {
+    return [self headers:@"column_headers" for:@"columnheader" at:1];
+}
+
+- (NSArray *)accessibilityRowHeaderUIElements {
+    return [self headers:@"row_headers" for:@"rowheader" at:0];
+}
+
+- (id)accessibilityCellForColumn:(NSInteger)column row:(NSInteger)row {
+    if (!tree || !is_table(node)) return nil;
+    for (NSNumber *key in tree->data[@"tables"][[node[@"id"] stringValue]][@"cells"]) {
+        SemanticElement *e = tree->elements[key];
+        if (e && [e->node[@"place"][0] integerValue] == row && [e->node[@"place"][1] integerValue] == column) return e;
+    }
+    return nil;
 }
 // }}}
 
@@ -1389,6 +1436,9 @@ level_of(NSDictionary *node) {
     if (S(accessibilityRows) || S(accessibilityVisibleRows) || S(accessibilitySelectedRows) || S(accessibilityRowCount)) return has_rows(node);
     if (S(accessibilityColumnCount)) return node[@"cols"] != nil;
     if (S(accessibilityRowIndexRange) || S(accessibilityColumnIndexRange)) return [[self accessibilityRole] isEqualToString:NSAccessibilityCellRole];
+    if (S(accessibilityColumnHeaderUIElements)) return [self accessibilityColumnHeaderUIElements].count > 0;
+    if (S(accessibilityRowHeaderUIElements)) return [self accessibilityRowHeaderUIElements].count > 0;
+    if (S(accessibilityCellForColumn:row:)) return is_table(node);
     if (S(accessibilitySelectedTextRange) || S(accessibilitySelectedText) || S(accessibilityInsertionPointLineNumber) ||
         S(accessibilityNumberOfCharacters) || S(accessibilityVisibleCharacterRange) || S(accessibilityStringForRange:) ||
         S(accessibilityAttributedStringForRange:) || S(accessibilityLineForIndex:) || S(accessibilityRangeForLine:) || S(accessibilityFrameForRange:))
