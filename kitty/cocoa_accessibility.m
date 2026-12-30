@@ -31,6 +31,8 @@ typedef enum { LIVE_OFF, LIVE_POLITE, LIVE_ASSERTIVE } Liveness;
     unsigned parent_id;
 }
 - (instancetype)initWithTree:(SemanticTree *)t node:(NSDictionary *)n;
+- (NSArray<SemanticElement *> *)rowElements;
+- (bool)hasNamedRows;
 @end
 
 @interface SemanticTree : NSObject {
@@ -51,7 +53,14 @@ typedef enum { LIVE_OFF, LIVE_POLITE, LIVE_ASSERTIVE } Liveness;
     // The suggestion that was said last, and when VoiceOver may be done with it
     NSString *suggestion;
     CFTimeInterval suggestion_until;
+    // The cell that has the focus, or had it last: the ids of its table and of
+    // itself, its row and column, and the text of their headers
+    NSDictionary *cell_place;
+    // What to say about it besides what is in it, and how often that changed
+    NSString *new_headers;
+    unsigned header_moves;
 }
+- (NSString *)newHeadersOf:(NSDictionary *)node;
 @end
 
 // How long typing has to stop before a suggestion is said, or the echo of the
@@ -361,6 +370,8 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     [shown release];
     [known_texts release];
     [last_item release];
+    [cell_place release];
+    [new_headers release];
     [suggestion release];
     [data release];
     [super dealloc];
@@ -810,6 +821,74 @@ time_since_key(void) {
     });
 }
 
+// The headers of the column or row that a cell is in, which can be its own
+- (NSString *)textOfHeaders:(NSString *)kind for:(NSString *)role at:(NSNumber *)index in:(NSNumber *)table {
+    NSMutableArray *ans = [NSMutableArray array];
+    for (NSNumber *key in data[@"tables"][table.stringValue][kind][index.stringValue]) {
+        SemanticElement *e = elements[key];
+        if (!e || !role_is(e->node, role)) continue;
+        NSString *text = [self nameOf:e->node];
+        if (!text.length) text = [self textOfNodes:@[ key ]];
+        if (text.length) [ans addObject:text];
+    }
+    return [ans componentsJoinedByString:@", "];
+}
+
+// The headers to say with a cell that the focus moved to: those of the column if
+// that is another one than before, those of the row if that is, and both for the
+// first cell. VoiceOver only says them by itself when its own cursor moves.
+- (NSString *)newHeadersOf:(NSDictionary *)node {
+    return new_headers && [cell_place[@"id"] isEqual:node[@"id"]] ? new_headers : nil;
+}
+
+- (void)setNewHeaders:(NSString *)text at:(NSDictionary *)place {
+    [new_headers autorelease];
+    new_headers = [text retain];
+    [cell_place autorelease];
+    cell_place = [place retain];
+}
+
+- (void)updateNewHeaders {
+    SemanticElement *focus = window_has_keyboard(window_id) ? [self focused] : nil;
+    NSDictionary *node = focus ? focus->node : nil;
+    if (!node[@"place"]) {
+        [self setNewHeaders:nil at:nil];
+        return;
+    }
+    NSNumber *row = node[@"place"][0], *col = node[@"place"][1], *table = node[@"table"];
+    NSDictionary *now = @{
+        @"table" : table, @"id" : node[@"id"], @"row" : row, @"col" : col,
+        @"column_headers" : [self textOfHeaders:@"column_headers" for:@"columnheader" at:col in:table],
+        @"row_headers" : [self textOfHeaders:@"row_headers" for:@"rowheader" at:row in:table],
+    };
+    bool new_column = true, new_row = true;
+    if ([cell_place[@"table"] isEqual:table]) {
+        // Rows that come or go can move the cell that the focus was on
+        SemanticElement *before = elements[cell_place[@"id"]];
+        NSArray *old = before && [before->node[@"table"] isEqual:table] ? before->node[@"place"] : @[ cell_place[@"row"], cell_place[@"col"] ];
+        const bool moved = ![cell_place[@"id"] isEqual:node[@"id"]];
+        new_column = (moved && ![old[1] isEqual:col]) || ![cell_place[@"column_headers"] isEqual:now[@"column_headers"]];
+        new_row = (moved && ![old[0] isEqual:row]) || ![cell_place[@"row_headers"] isEqual:now[@"row_headers"]];
+        if (!moved && !new_column && !new_row) {
+            [self setNewHeaders:new_headers at:now];
+            return;
+        }
+    }
+    // A header is not its own
+    NSMutableArray *parts = [NSMutableArray array];
+    if (new_column && !role_is(node, @"columnheader")) [parts addObject:now[@"column_headers"]];
+    if (new_row && !role_is(node, @"rowheader")) [parts addObject:now[@"row_headers"]];
+    [parts removeObject:@""];
+    [self setNewHeaders:[parts componentsJoinedByString:@", "] at:now];
+    // VoiceOver asks for them as the focus moves. When its own cursor comes back
+    // to the cell later on, it says the headers itself, and they would be there
+    // twice.
+    const unsigned moves = ++header_moves;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (trees[@(window_id)] == self && header_moves == moves) [self setNewHeaders:nil at:cell_place];
+    });
+}
+
 static NSArray *
 selected_children(NSDictionary *node, NSDictionary<NSNumber *, NSDictionary *> *nodes) {
     NSMutableArray *ans = [NSMutableArray array];
@@ -900,6 +979,13 @@ selection_changed(
     }
     SemanticElement *focus = [self focused], *item = focus ? [self activeItemOf:focus->node] : nil;
     SemanticElement *suggested = [self followTypingFrom:old_focus item:old_item nodes:old_nodes] ? item : nil;
+    [self updateNewHeaders];
+    void (^report_selection)(SemanticElement *) = ^(SemanticElement *e) {
+        // VoiceOver would say the first cell of the row and then the row, which has the focus
+        if (focus && focus != old_focus && role_is(focus->node, @"row") && [e hasNamedRows] && [[e rowElements] containsObject:focus]) return;
+        NSAccessibilityPostNotification(
+            e, has_rows(e->node) ? NSAccessibilitySelectedRowsChangedNotification : NSAccessibilitySelectedChildrenChangedNotification);
+    };
     for (NSNumber *key in elements) {
         SemanticElement *e = elements[key];
         NSDictionary *before = old_nodes[key], *now = e->node;
@@ -909,9 +995,7 @@ selection_changed(
         }
         if (before == now || [before isEqual:now]) {
             // The selected state is in the children
-            if (selection_changed(before, old_nodes, now, nodes, suggested))
-                NSAccessibilityPostNotification(
-                    e, has_rows(now) ? NSAccessibilitySelectedRowsChangedNotification : NSAccessibilitySelectedChildrenChangedNotification);
+            if (selection_changed(before, old_nodes, now, nodes, suggested)) report_selection(e);
             continue;
         }
         if (!same(before[@"children"], now[@"children"])) layout_changed = true;
@@ -921,9 +1005,7 @@ selection_changed(
         if (now[@"expanded"] && !same(before[@"expanded"], now[@"expanded"]) && (role_is(now, @"treeitem") || role_is(now, @"row")))
             NSAccessibilityPostNotification(
                 e, flag(now, @"expanded") ? NSAccessibilityRowExpandedNotification : NSAccessibilityRowCollapsedNotification);
-        if (selection_changed(before, old_nodes, now, nodes, suggested))
-            NSAccessibilityPostNotification(
-                e, has_rows(now) ? NSAccessibilitySelectedRowsChangedNotification : NSAccessibilitySelectedChildrenChangedNotification);
+        if (selection_changed(before, old_nodes, now, nodes, suggested)) report_selection(e);
     }
 
     // The focus stays in the field, where the user is typing, so this is how
@@ -1004,7 +1086,21 @@ selection_changed(
         SemanticElement *focus = [tree focused];
         if (focus && is_item(focus->node)) return NSAccessibilityTextFieldRole;
     }
+    // In a table, VoiceOver outlines the cell whose column has the number of the
+    // focused row, or the whole table. In an outline it is the row, which it still
+    // calls a table row.
+    if ([self hasNamedRows]) return NSAccessibilityOutlineRole;
     return platform_role(node)[0];
+}
+
+// Whether this is a table with rows that have names, so that the user goes from
+// row to row and not from cell to cell
+- (bool)hasNamedRows {
+    if (!is_table(node)) return false;
+    for (SemanticElement *e in [self rowElements]) {
+        if (role_is(e->node, @"row") && [e->node[@"label"] length]) return true;
+    }
+    return false;
 }
 
 - (NSAccessibilitySubrole)accessibilitySubrole {
@@ -1135,8 +1231,8 @@ selection_changed(
 - (NSArray<AXCustomContent *> *)accessibilityCustomContent {
     NSMutableArray<AXCustomContent *> *ans = [NSMutableArray array];
     if ([self isMenuItem]) return ans;
-    NSString *description = [self descriptionText], *place = [self placeInBranch];
-    for (NSString *text in @[ description ? description : @"", place ? place : @"" ]) {
+    NSString *headers = [tree newHeadersOf:node], *description = [self descriptionText], *place = [self placeInBranch];
+    for (NSString *text in @[ headers ? headers : @"", description ? description : @"", place ? place : @"" ]) {
         if (!text.length) continue;
         AXCustomContent *content = [AXCustomContent customContentWithLabel:@"" value:text];
         content.importance = AXCustomContentImportanceHigh;
@@ -1369,8 +1465,9 @@ selection_changed(
 }
 
 // Browsers give the headers to a table and to each of its cells, and VoiceOver
-// says those of a cell when the user gets to another column or row. A header is
-// not its own.
+// says those of a cell when its own cursor gets to another column or row. It
+// does not when the focus does, so then they are in the custom content. A header
+// is not its own.
 - (NSArray<SemanticElement *> *)headers:(NSString *)kind for:(NSString *)role at:(NSUInteger)axis {
     NSMutableArray *ans = [NSMutableArray array];
     if (!tree || role_is(node, role)) return ans;
@@ -1525,7 +1622,7 @@ selection_changed(
     if (S(setAccessibilityExpanded:) || S(setAccessibilityDisclosed:)) return [self accepts:@"expand"] || [self accepts:@"collapse"];
     if (S(isAccessibilityExpanded) || S(isAccessibilityDisclosed)) return node[@"expanded"] != nil;
     if (S(isAccessibilitySelected)) return node[@"selected"] != nil;
-    if (S(accessibilityDisclosureLevel) || S(accessibilityDisclosedRows) || S(accessibilityDisclosedByRow)) return node[@"level"] != nil;
+    if (S(accessibilityDisclosureLevel) || S(accessibilityDisclosedRows) || S(accessibilityDisclosedByRow)) return node[@"level"] != nil || role_is(node, @"treeitem");
     if (S(accessibilityRows) || S(accessibilityVisibleRows) || S(accessibilitySelectedRows) || S(accessibilityRowCount)) return has_rows(node);
     if (S(accessibilityColumnCount)) return node[@"cols"] != nil;
     if (S(accessibilityRowIndexRange) || S(accessibilityColumnIndexRange)) return [[self accessibilityRole] isEqualToString:NSAccessibilityCellRole];
