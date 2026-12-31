@@ -338,12 +338,17 @@ reads_value(NSDictionary *node) {
 
 static NSString *platform_text(NSDictionary *node);
 
+static bool
+is_text_group(NSDictionary *node) {
+    return [@[ @"code", @"note", @"log", @"timer" ] containsObject:node[@"role"]];
+}
+
 // A name with what a piece of code, a note, a log or a timer says after it. They are
 // groups on this platform, and VoiceOver reads the name of a group rather than its text.
 // With a caret, it reads the line that the caret is on.
 static NSString *
 with_text(NSDictionary *node, NSString *name) {
-    if (![@[ @"code", @"note", @"log", @"timer" ] containsObject:node[@"role"]] || node[@"sel"] || reads_value(node)) return name;
+    if (!is_text_group(node) || node[@"sel"] || reads_value(node)) return name;
     NSString *text = platform_text(node);
     if (!text.length) return name;
     return !name.length || [name isEqualToString:text] ? text : [NSString stringWithFormat:@"%@, %@", name, text];
@@ -766,7 +771,8 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
         if ([self isLive:e]) continue;
         NSDictionary *node = e->node;
         NSMutableDictionary *text = [NSMutableDictionary dictionaryWithObjectsAndKeys:node[@"role"], @"role", [self nameOf:node], @"name", nil];
-        if (!is_text_field(node) && !flag(node, @"protected") && !node[@"num"]) text[@"value"] = node[@"value"];
+        // The text of a log or a clock changes without being said, so it is not news along with a new name either
+        if (!is_text_field(node) && !is_text_group(node) && !flag(node, @"protected") && !node[@"num"]) text[@"value"] = node[@"value"];
         text[@"description"] = [self descriptionOf:node];
         text[@"help"] = [self helpOf:node];
         ans[node[@"id"]] = text;
