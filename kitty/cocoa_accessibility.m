@@ -288,6 +288,7 @@ platform_role(NSDictionary *node) {
     // Groups have no caret on this platform.
     if (has_caret(node) && !is_text_field(node)) return @[ NSAccessibilityTextAreaRole ];
     if (role_is(node, @"button") && node[@"pressed"]) return @[ NSAccessibilityCheckBoxRole, NSAccessibilityToggleSubrole ];
+    if (role_is(node, @"button") && node[@"has_popup"]) return @[ NSAccessibilityPopUpButtonRole ];
     // A static text says its value, which cannot be both the name and whether
     // it is checked.
     if (role_is(node, @"option") && node[@"checked"]) return @[ NSAccessibilityCheckBoxRole ];
@@ -607,11 +608,17 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
 
 // Updates {{{
 - (NSString *)textOf:(NSDictionary *)node {
+    return [self textOf:node withLive:true];
+}
+
+// With or without the live regions below it, which say what changes in them themselves
+- (NSString *)textOf:(NSDictionary *)node withLive:(bool)with_live {
     NSMutableArray *parts = [NSMutableArray array];
     if ([node[@"label"] length]) [parts addObject:node[@"label"]];
     if ([node[@"value"] length]) [parts addObject:node[@"value"]];
     for (SemanticElement *child in [self childrenOf:node]) {
-        NSString *text = [self textOf:child->node];
+        if (!with_live && liveness(child->node) != LIVE_OFF) continue;
+        NSString *text = [self textOf:child->node withLive:with_live];
         if (text.length) [parts addObject:text];
     }
     return [parts componentsJoinedByString:@", "];
@@ -622,7 +629,7 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     NSMutableDictionary *ans = [NSMutableDictionary dictionary];
     for (NSNumber *key in elements) {
         NSDictionary *node = elements[key]->node;
-        if (liveness(node) != LIVE_OFF && [shown containsObject:key]) ans[key] = [self textOf:node];
+        if (liveness(node) != LIVE_OFF && [shown containsObject:key]) ans[key] = [self textOf:node withLive:false];
     }
     return ans;
 }
@@ -932,7 +939,7 @@ time_since_key(void) {
 }
 
 // Choosing something in a menu closes it, so the focus moves in the same update
-// as a status says what happened. VoiceOver would cut that off to say what has
+// as a status or an alert says what happened. VoiceOver would cut that off to say what has
 // the focus now, so it waits until VoiceOver has begun on that. If the focus
 // moves on before then, it waits again. It goes into one announcement with the
 // name of the place that the focus is in now, as VoiceOver only says the last of two.
@@ -942,7 +949,7 @@ time_since_key(void) {
     NSDictionary<NSNumber *, NSString *> *live_text = [self liveText];
     for (NSNumber *key in live_text) {
         NSString *text = live_text[key];
-        if (text.length && ![text isEqual:old_live_text[key]] && liveness(elements[key]->node) == LIVE_POLITE) held[key] = text;
+        if (text.length && ![text isEqual:old_live_text[key]]) held[key] = text;
     }
 }
 
@@ -1178,7 +1185,7 @@ selection_changed(
     if (moved) [self sayHeldLater];
     [self announceRenames];
 
-    // What was already there when the program appeared is not news, unless it is an alert
+    // What was already there when the program appeared is not news
     NSDictionary<NSNumber *, NSString *> *live_text = [self liveText];
     const bool ticked = focus && focus == old_focus && !same(old_nodes[focus->node[@"id"]][@"checked"], focus->node[@"checked"]);
     // Of two announcements at once, VoiceOver only says the last. So what the focused
@@ -1191,8 +1198,7 @@ selection_changed(
     }
     for (NSNumber *key in [live_text.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         const bool assertive = liveness(elements[key]->node) == LIVE_ASSERTIVE;
-        if (is_first ? !assertive : same(old_live_text[key], live_text[key])) continue;
-        if (moved && !assertive) continue;
+        if (is_first || moved || same(old_live_text[key], live_text[key])) continue;
         [held removeObjectForKey:key];
         NSString *text = live_text[key];
         if (opening && text.length) {
@@ -1446,6 +1452,7 @@ selection_changed(
 - (NSArray *)accessibilityAttributeNames {
     NSArray *names = [[super accessibilityAttributeNames] arrayByAddingObjectsFromArray:@[ @"AXInvalid", @"AXElementBusy" ]];
     if (has_rows(node)) names = [names arrayByAddingObject:@"AXIsMultiSelectable"];
+    if (node[@"has_popup"]) names = [names arrayByAddingObjectsFromArray:@[ @"AXHasPopup", @"AXPopupValue" ]];
     if (node[@"pos"] && node[@"size"]) names = [names arrayByAddingObjectsFromArray:@[ @"AXARIAPosInSet", @"AXARIASetSize" ]];
     return menu_item_mark(node) ? [names arrayByAddingObject:(NSString *)kAXMenuItemMarkCharAttribute] : names;
 }
@@ -1454,6 +1461,10 @@ selection_changed(
     if (node[@"pos"] && node[@"size"]) {
         if ([attribute isEqualToString:@"AXARIAPosInSet"]) return node[@"pos"];
         if ([attribute isEqualToString:@"AXARIASetSize"]) return node[@"size"];
+    }
+    if (node[@"has_popup"]) {
+        if ([attribute isEqualToString:@"AXHasPopup"]) return @YES;
+        if ([attribute isEqualToString:@"AXPopupValue"]) return node[@"has_popup"];
     }
     if ([attribute isEqualToString:(NSString *)kAXMenuItemMarkCharAttribute]) return menu_item_mark(node);
     if ([attribute isEqualToString:@"AXInvalid"]) return flag(node, @"invalid") ? @"true" : @"false";

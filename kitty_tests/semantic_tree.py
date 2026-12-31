@@ -286,6 +286,17 @@ class TestSemanticTree(BaseTest):
             n = check(full(node(1, 'textbox', value='hunter2', **fields))).nodes[1]
             self.assertTrue(n['protected'])
             self.assertNotIn('value', n)
+        # what an element opens
+        for popup in ('menu', 'listbox', 'tree', 'grid', 'dialog'):
+            self.ae(check(full(node(1, 'button', has_popup=popup))).nodes[1]['has_popup'], popup)
+        for popup in (True, False, None, 'true', 'tooltip', ['menu'], {'menu': 1}):
+            self.assertNotIn('has_popup', check(full(node(1, 'button', has_popup=popup))).nodes[1])
+        # only some elements can be partly checked
+        for role in ('radio', 'menuitemradio', 'switch'):
+            self.assertIs(check(full(node(1, role, checked='mixed'))).nodes[1]['checked'], False)
+            self.assertIs(check(full(node(1, role, checked=True))).nodes[1]['checked'], True)
+        for role in ('checkbox', 'menuitemcheckbox', 'option', 'treeitem'):
+            self.ae(check(full(node(1, role, checked='mixed'))).nodes[1]['checked'], 'mixed')
         # what is in trees must not be logged
         secret = 'hunter2'
         for u in (full(node(1, label=secret + '\x00')), full(node(1, children=secret)), full(node(secret)), full(secret)):

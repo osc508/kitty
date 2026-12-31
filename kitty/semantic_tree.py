@@ -235,7 +235,10 @@ def clean_node(raw: Any) -> Node:
     ans['custom_actions'] = clean_custom_actions(as_list(raw.get('custom_actions')))
     checked, live = raw.get('checked'), raw.get('live')
     if isinstance(checked, bool) or checked == 'mixed':
-        ans['checked'] = checked
+        # these are either on or off
+        ans['checked'] = False if checked == 'mixed' and role in ('radio', 'menuitemradio', 'switch') else checked
+    if (popup := raw.get('has_popup')) in ('menu', 'listbox', 'tree', 'grid', 'dialog'):
+        ans['has_popup'] = popup
     if isinstance(live, str) and live in ('off', 'polite', 'assertive'):
         ans['live'] = live
     put('active', as_int(renamed('active_descendant', 'active'), 1))
