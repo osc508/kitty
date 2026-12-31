@@ -208,7 +208,7 @@ is_dialog(NSDictionary *node) {
 static bool
 is_place(NSDictionary *node) {
     static NSSet *roles = nil;
-    if (!roles) roles = [[NSSet alloc] initWithObjects:@"region", @"group", @"listbox", @"list", @"tree", @"table", @"grid", @"menu", @"toolbar", @"radiogroup", nil];
+    if (!roles) roles = [[NSSet alloc] initWithObjects:@"region", @"group", @"listbox", @"list", @"tree", @"table", @"grid", @"menu", @"toolbar", @"radiogroup", @"figure", @"tabpanel", nil];
     return [roles containsObject:node[@"role"]];
 }
 
