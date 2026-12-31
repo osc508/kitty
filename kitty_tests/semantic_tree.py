@@ -384,15 +384,46 @@ class TestSemanticTree(BaseTest):
         self.ae(json.loads(standard_b64decode(payload + '=' * (-len(payload) % 4))), {'value': 'é'})
         self.ae(self.take(), [])
 
+        # control characters are removed, except new lines and tabs where the value can have them
+        s.handle_escape_code(
+            body(
+                full(
+                    node(1, children=[2, 3, 4]),
+                    *(node(i, r, actions=['set_value'], **kw) for i, r, kw in ((2, 'textbox', {}), (3, 'textbox', {'multiline': True}), (4, 'code', {}))),
+                )
+            ),
+            0,
+        )
+        for node_id, expected in ((2, 'abc[201~'), (3, 'a\tb\nc[201~'), (4, 'a\tb\nc[201~')):
+            self.assertTrue(s.act(node_id, 'set_value', {'value': 'a\tb\nc\r\x1b[201~\x9b\x7f\0'}))
+            payload = self.osc[-1].rpartition(';')[2]
+            self.ae(json.loads(standard_b64decode(payload + '=' * (-len(payload) % 4))), {'value': expected}, node_id)
+        self.take()
+
         def announce(text, now=0.0, **kw):
             return s.handle_escape_code(body({'text': text, **kw}, 't=announce'), now)
 
         for i in range(6):
-            self.assertTrue(announce(str(i)))
-        self.ae([a.text for a in s.take_announcements()], ['0', '1', '2', '5'])
-        self.assertFalse(announce('x'))
-        self.assertTrue(announce('y', 1, priority='assertive'))
-        self.ae([tuple(a) for a in s.take_announcements()], [('y', True)])
+            self.ae(announce(str(i), i / 10), i < 4)
+        self.ae([a.text for a in s.take_announcements()], ['0', '1', '2', '3'])
+        # the latest is said once the second is over
+        self.assertFalse(announce('x', 0.6))
+        self.ae(s.late_announcement_due_at, 1)
+        self.assertFalse(s.release_late_announcement(0.9))
+        self.assertTrue(s.release_late_announcement(1))
+        self.assertIsNone(s.late_announcement_due_at)
+        self.assertFalse(s.release_late_announcement(3))
+        self.ae([a.text for a in s.take_announcements()], ['x'])
+        # and before anything newer
+        for i in range(5):
+            announce(str(i), 3)
+        self.assertTrue(announce('y', 4, priority='assertive'))
+        self.ae([tuple(a) for a in s.take_announcements()], [(x, False) for x in '01234'] + [('y', True)])
+        for i in range(5):
+            announce(str(i), 6)
+        s.end()
+        self.assertIsNone(s.late_announcement_due_at)
+        s.set_mode(MODE_SESSION, True, 0)
         self.assertFalse(announce('a\x07', 5))
 
     def test_semantic_tree_in_screen(self):

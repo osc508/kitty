@@ -540,6 +540,8 @@ class SemanticTree:
         self.assembler = Assembler()
         self.announcements: list[Announcement] = []
         self.announced_at: list[float] = []
+        # The latest of those that were too many, taken once the second is over
+        self.late_announcement: Announcement | None = None
         self.held: list[Message] = []
         self.held_bytes = 0
         self.waiting = False
@@ -698,15 +700,31 @@ class SemanticTree:
         except InvalidUpdate as e:
             self.log(f'Discarded an OSC {OSC_CODE} announcement: {e}')
             return False
-        self.announced_at = [t for t in self.announced_at if m.at - t < 1]
-        if len(self.announced_at) < ANNOUNCEMENTS_PER_SECOND:
+        self.release_late_announcement(m.at)
+        if self.can_announce(m.at):
             self.announced_at.append(m.at)
             self.announcements.append(a)
-        elif self.announcements:
-            self.announcements[-1] = a  # only the latest is news
-        else:
+            return True
+        self.late_announcement = a  # only the latest is news
+        return False
+
+    def can_announce(self, now: float) -> bool:
+        self.announced_at = [t for t in self.announced_at if now - t < 1]
+        return len(self.announced_at) < ANNOUNCEMENTS_PER_SECOND
+
+    def release_late_announcement(self, now: float) -> bool:
+        "Returns True if there is something to announce that had to wait"
+        if self.late_announcement is None or not self.can_announce(now):
             return False
+        self.announced_at.append(now)
+        self.announcements.append(self.late_announcement)
+        self.late_announcement = None
         return True
+
+    @property
+    def late_announcement_due_at(self) -> float | None:
+        "When to call release_late_announcement()"
+        return self.announced_at[0] + 1 if self.late_announcement is not None else None
 
     def take_announcements(self) -> list[Announcement]:
         ans, self.announcements = self.announcements, []
@@ -761,6 +779,11 @@ class SemanticTree:
             return True
         if not self.text_actions:
             return False
-        payload = base64_encode(json.dumps(data or {}, ensure_ascii=False).encode('utf-8')).decode('ascii')
+        data = dict(data or {})
+        if isinstance(data.get('value'), str):
+            # It comes from outside the program, which may take it for typing
+            multiline = node.get('multiline', False) or node['role'] in MULTILINE_ROLES
+            data['value'] = (multiline_control_chars_pat if multiline else control_chars_pat).sub('', data['value'])
+        payload = base64_encode(json.dumps(data, ensure_ascii=False).encode('utf-8')).decode('ascii')
         self.send_osc(f'{OSC_CODE};t=action:node={node_id}:do={action};{payload}')
         return True

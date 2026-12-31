@@ -1045,6 +1045,7 @@ class Window:
         )
         self.semantic_tree_poll_timer: int | None = None
         self.semantic_tree_refresh_timer: int | None = None
+        self.semantic_tree_announcement_timer: int | None = None
         if is_macos:
             from .fast_data_types import cocoa_semantic_trees_wanted
 
@@ -2211,10 +2212,23 @@ class Window:
     def semantic_tree_message(self, raw_data: memoryview, hold: bool) -> None:
         if self.semantic_tree.handle_escape_code(raw_data, monotonic(), hold):
             self.semantic_tree_changed()
+        self.wait_for_late_semantic_announcement()
 
     def semantic_tree_release(self) -> None:
         if self.semantic_tree.release():
             self.semantic_tree_changed()
+        self.wait_for_late_semantic_announcement()
+
+    def wait_for_late_semantic_announcement(self) -> None:
+        due_at = self.semantic_tree.late_announcement_due_at
+        if due_at is not None and self.semantic_tree_announcement_timer is None and not self.destroyed:
+            self.semantic_tree_announcement_timer = add_timer(self.on_late_semantic_announcement, max(0, due_at - monotonic()), False)
+
+    def on_late_semantic_announcement(self, timer_id: int | None) -> None:
+        self.semantic_tree_announcement_timer = None
+        if self.semantic_tree.release_late_announcement(monotonic()):
+            self.semantic_tree_changed()
+        self.wait_for_late_semantic_announcement()
 
     def on_alternate_screen_exit(self) -> None:
         if self.semantic_tree.on_alternate_screen_exit():
@@ -2238,14 +2252,14 @@ class Window:
             self.semantic_tree_refresh_timer = add_timer(self.present_semantic_tree, 0, False)
 
     def present_semantic_tree(self, timer_id: int | None = None) -> None:
-        from .fast_data_types import cocoa_semantic_tree_announce, cocoa_update_semantic_tree
+        from .fast_data_types import cocoa_update_semantic_tree
 
         self.semantic_tree_refresh_timer = None
         if self.destroyed:
             return
-        cocoa_update_semantic_tree(self.id, self.semantic_tree.as_json())
-        for a in self.semantic_tree.take_announcements():
-            cocoa_semantic_tree_announce(self.id, a.text, a.assertive)
+        # Together, because VoiceOver only says the last of several announcements at once
+        announcements = [a._asdict() for a in self.semantic_tree.take_announcements()]
+        cocoa_update_semantic_tree(self.id, self.semantic_tree.as_json(), json.dumps(announcements).encode('utf-8'))
 
     def semantic_tree_layout_changed(self) -> None:
         if is_macos:
@@ -2823,15 +2837,15 @@ class Window:
             remove_timer(self.clear_progress_timer)
             self.clear_progress_timer = 0
         self._stop_border_flash_timer()
-        for timer_id in (self.semantic_tree_poll_timer, self.semantic_tree_refresh_timer):
+        for timer_id in (self.semantic_tree_poll_timer, self.semantic_tree_refresh_timer, self.semantic_tree_announcement_timer):
             if timer_id is not None:
                 remove_timer(timer_id)
-        self.semantic_tree_poll_timer = self.semantic_tree_refresh_timer = None
+        self.semantic_tree_poll_timer = self.semantic_tree_refresh_timer = self.semantic_tree_announcement_timer = None
         self.semantic_tree = SemanticTree()  # its callbacks refer to this window
         if is_macos:
             from .fast_data_types import cocoa_update_semantic_tree
 
-            cocoa_update_semantic_tree(self.id, b'')
+            cocoa_update_semantic_tree(self.id, b'', b'[]')
         self.clipboard_request_manager.close()
         del self.kitten_result_processors
         if hasattr(self, 'screen'):

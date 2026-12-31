@@ -63,6 +63,22 @@ typedef enum { LIVE_OFF, LIVE_POLITE, LIVE_ASSERTIVE } Liveness;
     // VoiceOver has begun on the focused element
     unsigned focus_moves;
     NSMutableDictionary<NSNumber *, NSString *> *held;
+    // What else waits to be said: what the focused control did, the message about
+    // what is wrong with it, and what the program asked for
+    NSArray<NSString *> *opening;
+    NSString *problem;
+    NSArray<NSDictionary *> *requests;
+    unsigned plans; // how often it was decided when to say them, only the latest counts
+    bool joins_suggestion; // whether they go along with the suggestion that waits for a pause
+    // VoiceOver is about to say something, which an announcement would cut off, or
+    // which would cut off the announcement. After a focus move that goes for
+    // alerts too.
+    CFTimeInterval quiet_until;
+    bool quiet_holds_alerts;
+    NSMutableArray<NSNumber *> *live_at; // when live regions were announced in the last second
+    // When something was last announced, or VoiceOver was given something to say
+    // about the state of the focused element
+    CFTimeInterval spoke_at;
 }
 - (NSString *)newHeadersOf:(NSDictionary *)node;
 @end
@@ -72,6 +88,11 @@ typedef enum { LIVE_OFF, LIVE_POLITE, LIVE_ASSERTIVE } Liveness;
 static const CFTimeInterval typing_pause = 0.25;
 // Roughly how long a character takes to say. Nothing tells when VoiceOver is done.
 static const CFTimeInterval time_per_character = 0.05;
+// How long VoiceOver needs to begin on something. An announcement that comes
+// before that cuts it off or is lost, and one that comes later waits its turn.
+static const CFTimeInterval begin_time = 0.15;
+// How many announcements of live regions there can be in a second, the rest are put together
+static const NSUInteger max_live_per_second = 4;
 
 // kitty window id -> tree
 static NSMutableDictionary<NSNumber *, SemanticTree *> *trees = nil;
@@ -211,14 +232,27 @@ liveness(NSDictionary *node) {
     return LIVE_OFF;
 }
 
-// The description and position, for announcements
+// Whether it is a field to type in, and nothing else. In a combo box, VoiceOver
+// says the name of the field instead of the item that the user gets to if its
+// text can be set.
+static bool
+is_editable(NSDictionary *node) {
+    return is_text_field(node) && !role_is(node, @"combobox") && !flag(node, @"readonly") && !flag(node, @"disabled");
+}
+
+// The value, where the platform's own value is a state or a level and so cannot say it
 static NSString *
-help(NSDictionary *node) {
-    NSString *description = node[@"description"];
-    if (!node[@"pos"] || !node[@"size"]) return description;
-    // The platform cannot count the items of a list that is only partly there
-    NSString *position = [NSString stringWithFormat:@"%@ of %@", node[@"pos"], node[@"size"]];
-    return description.length ? [NSString stringWithFormat:@"%@, %@", description, position] : position;
+value_beside_state(NSDictionary *node) {
+    if (!node[@"checked"] && !node[@"pressed"] && !role_is(node, @"tab") && !(role_is(node, @"heading") && node[@"level"])) return nil;
+    return flag(node, @"protected") || [node[@"value"] isEqual:node[@"label"]] ? nil : node[@"value"];
+}
+
+// One text from several, without saying the same thing twice
+static NSString *
+joined(NSArray<NSString *> *parts) {
+    NSMutableOrderedSet<NSString *> *ans = [NSMutableOrderedSet orderedSetWithArray:parts];
+    [ans removeObject:@""];
+    return [ans.array componentsJoinedByString:@", "];
 }
 
 // The role and subrole on this platform. Those without a constant are the
@@ -318,8 +352,8 @@ with_text(NSDictionary *node, NSString *name) {
 // The label without the text that may come after it
 static NSString *
 own_label(NSDictionary *node) {
-    if ([node[@"role"] hasPrefix:@"menuitem"] && node[@"label"] && node[@"description"])
-        return [NSString stringWithFormat:@"%@, %@", node[@"label"], node[@"description"]];
+    if ([node[@"role"] hasPrefix:@"menuitem"] && node[@"label"])
+        return joined(@[ node[@"label"], node[@"value"] ? node[@"value"] : @"", node[@"description"] ? node[@"description"] : @"" ]);
     return !node[@"value"] && reads_value(node) ? nil : (NSString *)node[@"label"];
 }
 
@@ -462,6 +496,22 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
 }
 // }}}
 
+static CFTimeInterval
+time_now(void) {
+    return NSProcessInfo.processInfo.systemUptime;
+}
+
+// VoiceOver's own keys count too
+static CFTimeInterval
+time_since_key(void) {
+    return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGEventKeyDown);
+}
+
+static void
+later(CFTimeInterval seconds, dispatch_block_t block) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), block);
+}
+
 @implementation SemanticTree
 
 - (instancetype)initWithWindow:(id_type)wid {
@@ -481,6 +531,10 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     [cell_place release];
     [new_headers release];
     [held release];
+    [opening release];
+    [problem release];
+    [requests release];
+    [live_at release];
     [suggestion release];
     [data release];
     [super dealloc];
@@ -608,7 +662,7 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
 - (NSString *)textOf:(NSDictionary *)node withLive:(bool)with_live {
     NSMutableArray *parts = [NSMutableArray array];
     if ([node[@"label"] length]) [parts addObject:node[@"label"]];
-    if ([node[@"value"] length]) [parts addObject:node[@"value"]];
+    if ([node[@"value"] length] && !flag(node, @"protected")) [parts addObject:node[@"value"]];
     for (SemanticElement *child in [self childrenOf:node]) {
         if (!with_live && liveness(child->node) != LIVE_OFF) continue;
         NSString *text = [self textOf:child->node withLive:with_live];
@@ -630,6 +684,10 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
 - (void)announce:(NSString *)text assertive:(bool)assertive {
     // Only the window in use gets to speak
     if (!text.length || !window_has_keyboard(window_id)) return;
+    spoke_at = time_now();
+    // VoiceOver would drop this one for another that comes right after it
+    if (quiet_until <= spoke_at) quiet_holds_alerts = false;
+    quiet_until = MAX(quiet_until, spoke_at + begin_time);
     NSAccessibilityPostNotificationWithUserInfo(view_for(window_id).window, NSAccessibilityAnnouncementRequestedNotification, @{
         NSAccessibilityAnnouncementKey : text,
         NSAccessibilityPriorityKey : @(assertive ? NSAccessibilityPriorityHigh : NSAccessibilityPriorityMedium),
@@ -668,7 +726,7 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
         [todo removeLastObject];
         for (NSString *key in @[ @"label", @"value" ]) {
             NSString *part = node[key];
-            if (!part.length || ans.length >= max_text) continue;
+            if (!part.length || ans.length >= max_text || (key == (id)@"value" && flag(node, @"protected"))) continue;
             const NSUInteger room = max_text - ans.length;
             // Cut between characters
             if (part.length > room) part = [part substringToIndex:[part rangeOfComposedCharacterSequenceAtIndex:room].location];
@@ -685,6 +743,20 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     return node[@"label"] ? node[@"label"] : [self textOfNodes:node[@"labelled_by"]];
 }
 
+- (NSString *)descriptionOf:(NSDictionary *)node {
+    if (node[@"description"]) return node[@"description"];
+    return node[@"described_by"] ? [self textOfNodes:node[@"described_by"]] : nil;
+}
+
+// The description and position, for announcements
+- (NSString *)helpOf:(NSDictionary *)node {
+    NSString *description = [self descriptionOf:node];
+    if (!node[@"pos"] || !node[@"size"]) return description;
+    // The platform cannot count the items of a list that is only partly there
+    NSString *position = [NSString stringWithFormat:@"%@ of %@", node[@"pos"], node[@"size"]];
+    return description.length ? [NSString stringWithFormat:@"%@, %@", description, position] : position;
+}
+
 // What the nodes that the user is at say: the focused one, and the current
 // item of a text field
 - (NSDictionary<NSNumber *, NSDictionary *> *)textsAtUser {
@@ -695,22 +767,11 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
         NSDictionary *node = e->node;
         NSMutableDictionary *text = [NSMutableDictionary dictionaryWithObjectsAndKeys:node[@"role"], @"role", [self nameOf:node], @"name", nil];
         if (!is_text_field(node) && !flag(node, @"protected") && !node[@"num"]) text[@"value"] = node[@"value"];
-        text[@"description"] = node[@"description"];
-        text[@"help"] = help(node);
+        text[@"description"] = [self descriptionOf:node];
+        text[@"help"] = [self helpOf:node];
         ans[node[@"id"]] = text;
     }
     return ans;
-}
-
-static CFTimeInterval
-time_now(void) {
-    return NSProcessInfo.processInfo.systemUptime;
-}
-
-// VoiceOver's own keys count too
-static CFTimeInterval
-time_since_key(void) {
-    return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGEventKeyDown);
 }
 
 - (void)setKnownTexts:(NSDictionary *)texts {
@@ -809,7 +870,7 @@ time_since_key(void) {
 
 - (void)sayRenamesAfter:(CFTimeInterval)seconds {
     rename_due = time_now() + seconds;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    later(seconds, ^{
         if (trees[@(window_id)] == self) [self sayRenames];
     });
 }
@@ -836,6 +897,8 @@ time_since_key(void) {
         } else [self startsSaying:item_text];
         waits_for_pause = false;
     }
+    const bool interrupts = [self renameInterrupts];
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
     NSMutableDictionary *known = [NSMutableDictionary dictionaryWithDictionary:known_texts];
     for (NSNumber *key in [texts.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         NSDictionary *old = known_texts[key], *text = texts[key];
@@ -848,10 +911,28 @@ time_since_key(void) {
         }
         [parts removeObject:@""];
         if (!parts.count) continue;
-        [self announce:[parts componentsJoinedByString:@", "] assertive:false];
+        [names addObject:[parts componentsJoinedByString:@", "]];
         renamed_at = now;
     }
     [self setKnownTexts:known];
+    // VoiceOver only says the last of two, so what waits goes into the same one,
+    // unless it has yet to begin on another element
+    if ((joins_suggestion || names.count) && !(quiet_holds_alerts && now < quiet_until)) {
+        joins_suggestion = false;
+        [names addObjectsFromArray:[self takeNews]];
+    }
+    [self announce:joined(names) assertive:interrupts];
+}
+
+// Whether a new name answers a key press, such as Play turning into Pause.
+// VoiceOver would otherwise finish its hint about the button first, which takes
+// seconds, and only say the last of the names that came meanwhile. It never cuts
+// off what was said since the key, or the echo of typing.
+- (bool)renameInterrupts {
+    SemanticElement *focus = [self focused];
+    if (!focus || is_text_field(focus->node)) return false;
+    const CFTimeInterval elapsed = time_since_key();
+    return elapsed < 1 && time_now() - elapsed > spoke_at;
 }
 
 // The innermost named part of the interface that an element is in, such as a
@@ -904,67 +985,149 @@ time_since_key(void) {
     // VoiceOver cuts off an announcement when it starts on the element that
     // has the focus. One that comes once it has started waits its turn. After
     // 300 ms it sometimes says nothing.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    later(begin_time, ^{
         if (trees[@(window_id)] != self) return;
         SemanticElement *now = [self focused];
         NSMutableArray *parts = [NSMutableArray array];
         if (repeats && now == focus) {
             [parts addObject:[self textOf:focus->node]];
-            if (help(focus->node)) [parts addObject:help(focus->node)];
+            if ([self helpOf:focus->node]) [parts addObject:[self helpOf:focus->node]];
         }
         if (dialog && [self dialogsAround:now].firstObject == dialog) [parts addObject:[self introductionOfDialog:dialog->node]];
         if (place && [self placeAround:now] == place) [parts addObject:[self nameOf:place->node]];
         SemanticElement *item = opens && now == focus ? [self activeItemOf:focus->node] : nil;
         if (item) {
             [parts addObject:[self textOf:item->node]];
-            if (help(item->node)) [parts addObject:help(item->node)];
+            if ([self helpOf:item->node]) [parts addObject:[self helpOf:item->node]];
             NSDictionary *text = [self textsAtUser][item->node[@"id"]];
             if (text) {
                 [self know:text of:item->node[@"id"]];
                 [self startsSaying:text];
             }
         }
-        if (focus_moves == moves) [parts addObjectsFromArray:[self takeHeld]];
-        [parts removeObject:@""];
+        if (focus_moves == moves) [parts addObjectsFromArray:[self takeNews]];
         // VoiceOver starts on its hint for the item, which would come first.
-        [self announce:[parts componentsJoinedByString:@", "] assertive:repeats];
+        [self announce:joined(parts) assertive:repeats];
     });
 }
 
-// Choosing something in a menu closes it, so the focus moves in the same update
-// as a status or an alert says what happened. VoiceOver would cut that off to say what has
-// the focus now, so it waits until VoiceOver has begun on that. If the focus
-// moves on before then, it waits again. It goes into one announcement with the
-// name of the place that the focus is in now, as VoiceOver only says the last of two.
-- (void)holdChangesFrom:(NSDictionary<NSNumber *, NSString *> *)old_live_text {
-    focus_moves++;
+// Keep what live regions say that is new until there is a good moment for it.
+// Returns whether there is any.
+- (bool)holdChangesFrom:(NSDictionary<NSNumber *, NSString *> *)old_live_text {
     if (!held) held = [[NSMutableDictionary alloc] init];
+    bool changed = false;
     NSDictionary<NSNumber *, NSString *> *live_text = [self liveText];
     for (NSNumber *key in live_text) {
         NSString *text = live_text[key];
-        if (text.length && ![text isEqual:old_live_text[key]]) held[key] = text;
+        if (!text.length || [text isEqual:old_live_text[key]]) continue;
+        held[key] = text;
+        changed = true;
     }
+    return changed;
 }
 
-// Goes after introduceFrom:, which takes what is held along if it has something to say
-- (void)sayHeldLater {
-    if (!held.count) return;
-    const unsigned moves = focus_moves;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        if (trees[@(window_id)] != self || focus_moves != moves) return;
-        [self announce:[[self takeHeld] componentsJoinedByString:@", "] assertive:false];
+// Whether an alert or an assertive announcement waits
+- (bool)isUrgent {
+    for (NSDictionary *request in requests) {
+        if (flag(request, @"assertive")) return true;
+    }
+    for (NSNumber *key in held) {
+        if (elements[key] && liveness(elements[key]->node) == LIVE_ASSERTIVE) return true;
+    }
+    return false;
+}
+
+- (void)setOpening:(NSArray<NSString *> *)words problem:(NSString *)message requests:(NSArray<NSDictionary *> *)announcements {
+    [words retain];
+    [opening release];
+    opening = words;
+    [message retain];
+    [problem release];
+    problem = message;
+    [announcements retain];
+    [requests release];
+    requests = announcements;
+}
+
+// Everything that waits and is still true. Each is only said once.
+- (NSArray<NSString *> *)takeNews {
+    NSMutableArray<NSString *> *ans = [NSMutableArray arrayWithArray:opening ? opening : @[]], *messages = [NSMutableArray array];
+    NSDictionary<NSNumber *, NSString *> *live_text = held.count ? [self liveText] : nil;
+    for (NSNumber *key in [held.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        if ([held[key] isEqual:live_text[key]]) [messages addObject:held[key]];
+    }
+    if (messages.count) {
+        if (!live_at) live_at = [[NSMutableArray alloc] init];
+        [live_at addObject:@(time_now())];
+    }
+    for (NSDictionary *request in requests) [messages addObject:request[@"text"]];
+    // An alert often says what is wrong as well
+    bool is_said = !problem.length;
+    for (NSString *message in messages) is_said = is_said || [message rangeOfString:problem].location != NSNotFound;
+    if (!is_said) [ans addObject:[[problem retain] autorelease]];
+    [ans addObjectsFromArray:messages];
+    [held removeAllObjects];
+    [self setOpening:nil problem:nil requests:nil];
+    return ans;
+}
+
+// Decide when to say what waits. Of two announcements at once, VoiceOver only
+// says the last, so all of it always goes into one.
+//
+// Choosing something in a menu closes it, so the focus moves in the same update
+// as a status or an alert says what happened. VoiceOver would cut that off to say
+// what has the focus now, so it waits until VoiceOver has begun on that. If the
+// focus moves on before then, it waits again. introduceFrom: takes it along if it
+// has something to say about the place that the focus is in now.
+//
+// Ticking an item often changes a count too, and a filter list has a new first
+// result and a new count at once. If the count is announced right away, VoiceOver
+// does not say "checked", or the result.
+- (void)planNews:(bool)changed arrived:(bool)arrived waitsForItem:(bool)waits_for_item {
+    const unsigned plan = ++plans;
+    // Only the window in use gets to speak, and it is old news later on
+    if (!window_has_keyboard(window_id)) {
+        [held removeAllObjects];
+        [self setOpening:nil problem:nil requests:nil];
+        return;
+    }
+    const CFTimeInterval now = time_now();
+    const bool is_typing = waits_for_pause && rename_due > 0;
+    if (arrived) {
+        quiet_until = now + begin_time;
+        quiet_holds_alerts = true;
+    } else if (is_typing) quiet_until = MAX(quiet_until, now + typing_pause + 0.05);
+    else if (waits_for_item) quiet_until = MAX(quiet_until, now + begin_time);
+    const bool has_more = requests.count || opening.count || problem;
+    if (!has_more && (!held.count || !(arrived || is_typing || changed))) {
+        // What was planned before still goes
+        plans = plan - 1;
+        return;
+    }
+
+    CFTimeInterval due = now;
+    const bool is_quiet = quiet_until > now && (quiet_holds_alerts || ![self isUrgent]);
+    if (is_quiet) due = quiet_until;
+    // Only when nothing else has to be said, as that comes with it otherwise
+    while (live_at.count && now - live_at[0].doubleValue >= 1) [live_at removeObjectAtIndex:0];
+    if (!has_more && live_at.count >= max_live_per_second) due = MAX(due, live_at[live_at.count - max_live_per_second].doubleValue + 1);
+    // Whether something urgent may cut off what VoiceOver is saying
+    const bool cuts_off = !(is_quiet && quiet_holds_alerts);
+    if (due <= now) {
+        [self sayNews:cuts_off];
+        return;
+    }
+    later(due - now, ^{
+        if (trees[@(window_id)] != self || plans != plan) return;
+        // The suggestion takes it along
+        if (waits_for_pause && rename_due > 0) joins_suggestion = true;
+        else [self sayNews:cuts_off];
     });
 }
 
-// What is held and still true. Each is only said once.
-- (NSArray<NSString *> *)takeHeld {
-    NSMutableArray<NSString *> *ans = [NSMutableArray array];
-    NSDictionary<NSNumber *, NSString *> *live_text = held.count ? [self liveText] : nil;
-    for (NSNumber *key in [held.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
-        if ([held[key] isEqual:live_text[key]]) [ans addObject:held[key]];
-    }
-    [held removeAllObjects];
-    return ans;
+- (void)sayNews:(bool)cuts_off {
+    const bool assertive = cuts_off && [self isUrgent];
+    [self announce:joined([self takeNews]) assertive:assertive];
 }
 
 // The headers of the column or row that a cell is in, which can be its own
@@ -1030,7 +1193,7 @@ time_since_key(void) {
     // to the cell later on, it says the headers itself, and they would be there
     // twice.
     const unsigned moves = ++header_moves;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    later(1, ^{
         if (trees[@(window_id)] == self && header_moves == moves) [self setNewHeaders:nil at:cell_place];
     });
 }
@@ -1058,6 +1221,25 @@ same(id a, id b) {
     return a == b || [a isEqual:b];
 }
 
+// Whether the parts that VoiceOver says by itself when they change are the same
+static bool
+has_same_state(NSDictionary *a, NSDictionary *b) {
+    return same(a[@"checked"], b[@"checked"]) && same(a[@"pressed"], b[@"pressed"]) && same(a[@"expanded"], b[@"expanded"]) && same(a[@"selected"], b[@"selected"]);
+}
+
+// Whether a node has another name, which can come from other nodes
+static bool
+is_renamed(NSDictionary *before, NSDictionary<NSNumber *, NSDictionary *> *old_nodes, NSDictionary *now, NSDictionary<NSNumber *, NSDictionary *> *nodes) {
+    // A clock that ticks or a log that grows has another value, not another title
+    if (!same(own_label(before), own_label(now))) return true;
+    if (now[@"label"]) return false;
+    if (!same(before[@"labelled_by"], now[@"labelled_by"])) return true;
+    for (NSNumber *key in now[@"labelled_by"]) {
+        if (!same(old_nodes[key][@"label"], nodes[key][@"label"]) || !same(old_nodes[key][@"value"], nodes[key][@"value"])) return true;
+    }
+    return false;
+}
+
 // A suggestion that is announced must not be reported as well
 static bool
 selection_changed(
@@ -1069,12 +1251,13 @@ selection_changed(
 }
 
 // Returns whether controls came, went or moved
-- (bool)update:(NSDictionary *)new_data {
+- (bool)update:(NSDictionary *)new_data announcing:(NSArray<NSDictionary *> *)announcements {
     const bool is_first = data == nil;
     SemanticElement *old_focus = [self focused], *old_item = old_focus ? [self activeItemOf:old_focus->node] : nil;
     NSArray<SemanticElement *> *old_dialogs = [self dialogsAround:old_focus];
     SemanticElement *old_place = [self placeAround:old_focus];
     NSString *old_place_name = old_place ? [self nameOf:old_place->node] : nil;
+    NSString *old_name = old_focus ? [self nameOf:old_focus->node] : nil, *old_description = old_focus ? [self descriptionOf:old_focus->node] : nil;
     const bool had_item = old_item || (old_focus && is_item(old_focus->node));
     NSDictionary *old_live_text = [self liveText];
     NSDictionary<NSNumber *, SemanticElement *> *old_elements = [[elements copy] autorelease];
@@ -1139,14 +1322,14 @@ selection_changed(
             layout_changed = true;
             continue;
         }
+        // The name can be in other nodes
+        if (is_renamed(before, old_nodes, now, nodes)) NSAccessibilityPostNotification(e, NSAccessibilityTitleChangedNotification);
         if (before == now || [before isEqual:now]) {
             // The selected state is in the children
             if (selection_changed(before, old_nodes, now, nodes, suggested)) report_selection(e);
             continue;
         }
         if (!same(before[@"children"], now[@"children"])) layout_changed = true;
-        // A clock that ticks or a log that grows has another value, not another title.
-        if (!same(own_label(before), own_label(now))) NSAccessibilityPostNotification(e, NSAccessibilityTitleChangedNotification);
         if (!same(platform_value(before), platform_value(now))) NSAccessibilityPostNotification(e, NSAccessibilityValueChangedNotification);
         // What is in a field was rejected, or isn't any more, and something started or
         // stopped loading: kAXInvalidStatusChangedNotification and
@@ -1172,44 +1355,30 @@ selection_changed(
     if (item && item != old_item && !suggested && window_has_keyboard(window_id))
         NSAccessibilityPostNotification(focus, NSAccessibilitySelectedChildrenChangedNotification);
 
-    const bool moved = !is_first && focus != old_focus && window_has_keyboard(window_id);
-    if (moved) [self holdChangesFrom:old_live_text];
-    [self introduceFrom:old_focus hadItem:had_item || suggested dialogs:old_dialogs place:old_place named:old_place_name];
-    if (moved) [self sayHeldLater];
-    [self announceRenames];
-
+    const bool has_keyboard_now = window_has_keyboard(window_id);
+    if (!is_first && focus != old_focus && has_keyboard_now) focus_moves++;
     // What was already there when the program appeared is not news
-    NSDictionary<NSNumber *, NSString *> *live_text = [self liveText];
-    const bool ticked = focus && focus == old_focus && !same(old_nodes[focus->node[@"id"]][@"checked"], focus->node[@"checked"]);
-    // Of two announcements at once, VoiceOver only says the last. So what the focused
-    // control did goes into the same one as what the program says.
-    NSString *opening = focus && focus == old_focus ? opening_word(old_nodes[focus->node[@"id"]], focus->node) : nil;
-    // VoiceOver says nothing by itself when the focused element becomes invalid or busy.
-    if (focus && focus == old_focus && old_nodes[focus->node[@"id"]]) {
-        NSString *words = problem_words(old_nodes[focus->node[@"id"]], focus->node);
-        if (words) opening = opening ? [NSString stringWithFormat:@"%@, %@", opening, words] : words;
+    const bool changed = !is_first && [self holdChangesFrom:old_live_text];
+    NSMutableArray<NSString *> *words = [NSMutableArray arrayWithArray:opening ? opening : @[]];
+    NSString *message = problem;
+    NSDictionary *before = focus && focus == old_focus ? old_nodes[focus->node[@"id"]] : nil;
+    if (before) {
+        if (!has_same_state(before, focus->node)) spoke_at = time_now();
+        // VoiceOver says nothing by itself when the focused element becomes invalid or busy
+        NSString *opened = opening_word(before, focus->node), *wrong = problem_words(before, focus->node);
+        if (opened.length) [words addObject:opened];
+        if (wrong.length) [words addObject:wrong];
+        // What is wrong is in the description. It comes with a new name anyway.
+        NSString *description = [self descriptionOf:focus->node];
+        if (flag(focus->node, @"invalid") && !same(description, old_description) && same([self nameOf:focus->node], old_name)) message = description;
     }
-    for (NSNumber *key in [live_text.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
-        const bool assertive = liveness(elements[key]->node) == LIVE_ASSERTIVE;
-        if (is_first || moved || same(old_live_text[key], live_text[key])) continue;
-        [held removeObjectForKey:key];
-        NSString *text = live_text[key];
-        if (opening && text.length) {
-            [self announce:[NSString stringWithFormat:@"%@, %@", opening, text] assertive:assertive];
-            opening = nil;
-            continue;
-        }
-        if (!ticked || assertive) {
-            [self announce:text assertive:assertive];
-            continue;
-        }
-        // Ticking an item often changes a count too. If the count is announced
-        // right away, VoiceOver doesn't say "checked"
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            if (trees[@(window_id)] == self && same([self liveText][key], text)) [self announce:text assertive:false];
-        });
-    }
-    if (opening) [self announce:opening assertive:false];
+    [self setOpening:words problem:message requests:requests ? [requests arrayByAddingObjectsFromArray:announcements] : announcements];
+    [self introduceFrom:old_focus hadItem:had_item || suggested dialogs:old_dialogs place:old_place named:old_place_name];
+    [self announceRenames];
+    const bool ticked = before && !same(before[@"checked"], focus->node[@"checked"]);
+    // What a live region says is announced anyway
+    const bool has_new_item = item && item != old_item && ![self isLive:item];
+    [self planNews:changed arrived:focus && focus != old_focus && has_keyboard_now waitsForItem:ticked || has_new_item];
     return layout_changed;
 }
 // }}}
@@ -1378,12 +1547,14 @@ selection_changed(
 
 // Contents {{{
 - (NSString *)accessibilityLabel {
-    NSString *label = platform_label(node);
-    if (![self isRoot]) return label;
+    // It can come from other elements
+    NSString *others = node[@"label"] || !tree ? nil : [tree textOfNodes:node[@"labelled_by"]];
+    if (!others.length) others = nil;
+    if (![self isRoot]) return others ? with_text(node, others) : platform_label(node);
     // Says whose interface this is, so that a program cannot pass its own
     // controls off as those of the terminal
     NSString *name = tree->data[@"name"];
-    label = node[@"label"];
+    NSString *label = node[@"label"] ? node[@"label"] : others;
     return !label || [label isEqualToString:name] ? name : [NSString stringWithFormat:@"%@, %@", name, label];
 }
 
@@ -1395,20 +1566,15 @@ selection_changed(
     return [[self accessibilityRole] isEqualToString:NSAccessibilityMenuItemRole];
 }
 
-- (NSString *)descriptionText {
-    if (node[@"description"]) return node[@"description"];
-    return tree && node[@"described_by"] ? [tree textOfNodes:node[@"described_by"]] : nil;
-}
-
 // VoiceOver reads what is important here right after the name. It reads the
 // help of an element seconds later, or never if the user goes on before that.
 // In menus it reads neither at once, so there it is in the label.
 - (NSArray<AXCustomContent *> *)accessibilityCustomContent {
     NSMutableArray<AXCustomContent *> *ans = [NSMutableArray array];
     if ([self isMenuItem]) return ans;
-    NSString *headers = [tree newHeadersOf:node], *description = [self descriptionText], *place = [self placeInBranch];
-    NSString *states = problem_words(nil, node);
-    for (NSString *text in @[ headers ? headers : @"", states ? states : @"", description ? description : @"", place ? place : @"" ]) {
+    NSString *headers = [tree newHeadersOf:node], *description = [tree descriptionOf:node], *place = [self placeInBranch];
+    NSString *states = problem_words(nil, node), *value = value_beside_state(node);
+    for (NSString *text in @[ headers ? headers : @"", states ? states : @"", value ? value : @"", description ? description : @"", place ? place : @"" ]) {
         if (!text.length) continue;
         AXCustomContent *content = [AXCustomContent customContentWithLabel:@"" value:text];
         content.importance = AXCustomContentImportanceHigh;
@@ -1466,8 +1632,9 @@ selection_changed(
     return [super accessibilityAttributeValue:attribute];
 }
 
+// VoiceOver reads this beside the text, although it is only there to see in an empty field
 - (NSString *)accessibilityPlaceholderValue {
-    return node[@"placeholder"];
+    return [node[@"value"] length] ? nil : node[@"placeholder"];
 }
 
 - (BOOL)isAccessibilityEnabled {
@@ -1809,6 +1976,23 @@ selection_changed(
     return ans.count ? ans : nil;
 }
 
+// The old way to ask, which is the one that the questions of assistive technology
+// go through. It says yes to everything otherwise, and VoiceOver then calls a
+// text that can only be read "edit text". The user can type in a text field even
+// if the program does not let assistive technology change its text or its caret.
+// As in browsers, both count as settable then, or VoiceOver says nothing when the
+// caret moves.
+- (BOOL)accessibilityIsAttributeSettable:(NSAccessibilityAttributeName)attribute {
+    if ([attribute isEqualToString:NSAccessibilityValueAttribute]) return [self accepts:@"set_value"] || is_editable(node);
+    if ([attribute isEqualToString:NSAccessibilitySelectedTextRangeAttribute]) return [self accepts:@"set_selection"] || is_editable(node);
+    // There is nothing to ask above this: NSAccessibilityElement does not have this method
+    // AppKit would ask this method again
+    if ([attribute isEqualToString:NSAccessibilityFocusedAttribute]) return YES;
+    if ([attribute isEqualToString:NSAccessibilityExpandedAttribute] || [attribute isEqualToString:NSAccessibilityDisclosingAttribute])
+        return [self isAccessibilitySelectorAllowed:@selector(setAccessibilityExpanded:)];
+    return NO;
+}
+
 // Only offer what the program would act on
 - (BOOL)isAccessibilitySelectorAllowed:(SEL)s {
 #define S(x) (s == @selector(x))
@@ -1975,13 +2159,18 @@ cocoa_semantic_trees_wanted(PyObject *self UNUSED, PyObject *args UNUSED) {
 static PyObject *
 cocoa_update_semantic_tree(PyObject *self UNUSED, PyObject *args) {
     unsigned long long window_id;
-    const char *json;
-    Py_ssize_t sz;
-    if (!PyArg_ParseTuple(args, "Ky#", &window_id, &json, &sz)) return NULL;
+    const char *json, *announcements_json;
+    Py_ssize_t sz, announcements_sz;
+    if (!PyArg_ParseTuple(args, "Ky#y#", &window_id, &json, &sz, &announcements_json, &announcements_sz)) return NULL;
     COCOA_GUARD_BEGIN;
     @autoreleasepool {
         NSNumber *key = @(window_id);
         bool layout_changed = false;
+        NSArray *announcements = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:announcements_json length:announcements_sz] options:0 error:nil];
+        if (![announcements isKindOfClass:[NSArray class]]) {
+            PyErr_SetString(PyExc_ValueError, "Announcements are not valid JSON");
+            return NULL;
+        }
         if (sz) {
             NSDictionary *data = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:sz] options:0 error:nil];
             if (![data isKindOfClass:[NSDictionary class]]) {
@@ -1993,14 +2182,20 @@ cocoa_update_semantic_tree(PyObject *self UNUSED, PyObject *args) {
                 tree = [[[SemanticTree alloc] initWithWindow:window_id] autorelease];
                 trees[key] = tree;
             }
-            layout_changed = [tree update:data];
-        } else if (trees[key]) {
+            layout_changed = [tree update:data announcing:announcements];
+        } else {
+            // There is nothing for them to wait for
+            SemanticTree *none = [[[SemanticTree alloc] initWithWindow:window_id] autorelease];
+            [none setOpening:nil problem:nil requests:announcements];
+            [none sayNews:true];
+        }
+        if (!sz && trees[key]) {
             for (SemanticElement *e in trees[key]->elements.objectEnumerator) {
                 NSAccessibilityPostNotification(e, NSAccessibilityUIElementDestroyedNotification);
             }
             [trees removeObjectForKey:key];
             layout_changed = true;
-        } else Py_RETURN_NONE;
+        } else if (!sz) Py_RETURN_NONE;
         report_layout(layout_changed, window_id);
     }
     Py_RETURN_NONE;
@@ -2022,26 +2217,10 @@ cocoa_semantic_tree_layout_changed(PyObject *self UNUSED, PyObject *args UNUSED)
     COCOA_PY_GUARD_END(NULL);
 }
 
-static PyObject *
-cocoa_semantic_tree_announce(PyObject *self UNUSED, PyObject *args) {
-    unsigned long long window_id;
-    const char *text;
-    int assertive;
-    if (!PyArg_ParseTuple(args, "Ksp", &window_id, &text, &assertive)) return NULL;
-    COCOA_GUARD_BEGIN;
-    @autoreleasepool {
-        SemanticTree *t = [[[SemanticTree alloc] initWithWindow:window_id] autorelease];
-        [t announce:@(text) assertive:assertive];
-    }
-    Py_RETURN_NONE;
-    COCOA_PY_GUARD_END(NULL);
-}
-
 static PyMethodDef module_methods[] = {
     {"cocoa_semantic_trees_wanted", cocoa_semantic_trees_wanted, METH_NOARGS, ""},
     {"cocoa_update_semantic_tree", cocoa_update_semantic_tree, METH_VARARGS, ""},
     {"cocoa_semantic_tree_layout_changed", cocoa_semantic_tree_layout_changed, METH_NOARGS, ""},
-    {"cocoa_semantic_tree_announce", cocoa_semantic_tree_announce, METH_VARARGS, ""},
     {NULL, NULL, 0, NULL} /* Sentinel */
 };
 
