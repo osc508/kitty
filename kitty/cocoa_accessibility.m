@@ -1133,7 +1133,11 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
         quiet_until = now + begin_time;
         quiet_holds_alerts = true;
     } else if (is_typing) quiet_until = MAX(quiet_until, now + typing_pause + 0.05);
-    else if (waits_for_item) quiet_until = MAX(quiet_until, now + begin_time);
+    else if (waits_for_item) {
+        // An alert would cut "checked" off too, so it waits as after a focus change
+        quiet_until = MAX(quiet_until, now + begin_time);
+        quiet_holds_alerts = true;
+    }
     const bool has_more = requests.count || opening.count || problem;
     if (!has_more && (!held.count || !(arrived || is_typing || changed))) {
         // What was planned before still goes
