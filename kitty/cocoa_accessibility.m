@@ -362,12 +362,22 @@ is_text_group(NSDictionary *node) {
     return [@[ @"code", @"note", @"log", @"timer" ] containsObject:node[@"role"]];
 }
 
-// A name with what a piece of code, a note, a log or a timer says after it. They are
+// Whether it is a live region other than a plain text. VoiceOver's cursor passes over a
+// group with a value and no name, so these need both.
+static bool
+is_live_element(NSDictionary *node) {
+    return reads_value(node) && !role_is(node, @"text") && !role_is(node, @"option");
+}
+
+// A name with what a piece of code, a note, a log, a timer or a live region says after it. They are
 // groups on this platform, and VoiceOver reads the name of a group rather than its text.
 // With a caret, it reads the line that the caret is on.
 static NSString *
 with_text(NSDictionary *node, NSString *name) {
-    if (!is_text_group(node) || node[@"sel"] || reads_value(node)) return name;
+    const bool is_live = is_live_element(node);
+    if (is_live && node[@"label"]) name = node[@"label"];
+    if (!is_text_group(node) && !(is_live && [platform_role(node)[0] isEqualToString:NSAccessibilityGroupRole])) return name;
+    if (node[@"sel"]) return name;
     NSString *text = platform_text(node);
     if (!text.length) return name;
     return !name.length || [name isEqualToString:text] ? text : [NSString stringWithFormat:@"%@, %@", name, text];
