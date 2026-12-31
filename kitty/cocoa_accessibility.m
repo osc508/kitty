@@ -1762,8 +1762,15 @@ selection_changed(
 // }}}
 
 // Actions {{{
+// A press is also how to get into something that can only take the focus, such
+// as a text field. Browsers do the same. VoiceOver's cursor alone does not move
+// the program's focus.
+- (NSString *)pressAction {
+    return ![self accepts:@"click"] && [self accepts:@"focus"] ? @"focus" : @"click";
+}
+
 - (BOOL)accessibilityPerformPress {
-    return [self perform:@"click" with:nil];
+    return [self perform:[self pressAction] with:nil];
 }
 
 - (BOOL)accessibilityPerformPick {
@@ -1805,7 +1812,7 @@ selection_changed(
 // Only offer what the program would act on
 - (BOOL)isAccessibilitySelectorAllowed:(SEL)s {
 #define S(x) (s == @selector(x))
-    if (S(accessibilityPerformPress)) return [self accepts:@"click"];
+    if (S(accessibilityPerformPress)) return [self accepts:[self pressAction]];
     if (S(accessibilityPerformPick)) return [self accepts:@"click"] && [[self accessibilityRole] isEqualToString:NSAccessibilityMenuItemRole];
     if (S(accessibilityPerformIncrement)) return [self accepts:@"increment"];
     if (S(accessibilityPerformDecrement)) return [self accepts:@"decrement"];
