@@ -91,6 +91,8 @@ static const CFTimeInterval time_per_character = 0.05;
 // How long VoiceOver needs to begin on something. An announcement that comes
 // before that cuts it off or is lost, and one that comes later waits its turn.
 static const CFTimeInterval begin_time = 0.15;
+// The least time between two new names after a key press
+static const CFTimeInterval gap_after_key = 0.5;
 // How many announcements of live regions there can be in a second, the rest are put together
 static const NSUInteger max_live_per_second = 4;
 
@@ -884,7 +886,7 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
     // talking, so without a key press they have to wait longer. The least wait
     // lets VoiceOver begin on a focused element first, as with dialogs.
     const CFTimeInterval now = time_now(), key_at = now - time_since_key();
-    const CFTimeInterval gap = key_at <= renamed_at ? 5 : waits_for_pause ? 0 : 0.5;
+    const CFTimeInterval gap = key_at <= renamed_at ? 5 : waits_for_pause ? 0 : gap_after_key;
     const CFTimeInterval due = MAX(now + 0.15, renamed_at > 0 ? renamed_at + gap : 0);
     // A key press can bring it forward, and then the later call does nothing
     if (rename_due > 0 && rename_due <= due) return;
@@ -920,7 +922,7 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
         } else [self startsSaying:item_text];
         waits_for_pause = false;
     }
-    const bool interrupts = [self renameInterrupts];
+    bool interrupts = [self renameInterrupts];
     NSMutableArray<NSString *> *names = [NSMutableArray array];
     NSMutableDictionary *known = [NSMutableDictionary dictionaryWithDictionary:known_texts];
     for (NSNumber *key in [texts.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
@@ -942,6 +944,7 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
     // unless it has yet to begin on another element
     if ((joins_suggestion || names.count) && !(quiet_holds_alerts && now < quiet_until)) {
         joins_suggestion = false;
+        interrupts = interrupts || [self isUrgent];
         [names addObjectsFromArray:[self takeNews]];
     }
     [self announce:joined(names) assertive:interrupts];
@@ -1131,6 +1134,9 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
     CFTimeInterval due = now;
     const bool is_quiet = quiet_until > now && (quiet_holds_alerts || ![self isUrgent]);
     if (is_quiet) due = quiet_until;
+    // A button turns from Pause into Start as a status says that the time is up. The new
+    // name would cut that off, so it takes it along. This is only in case it does not.
+    if (!is_typing && rename_due > 0 && rename_due - now <= gap_after_key) due = MAX(due, rename_due + 0.02);
     // Only when nothing else has to be said, as that comes with it otherwise
     while (live_at.count && now - live_at[0].doubleValue >= 1) [live_at removeObjectAtIndex:0];
     if (!has_more && live_at.count >= max_live_per_second) due = MAX(due, live_at[live_at.count - max_live_per_second].doubleValue + 1);
