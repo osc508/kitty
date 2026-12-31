@@ -77,7 +77,7 @@ TEXT_ACTIONS = frozenset(('set_value', 'set_selection'))
 
 STRING_FIELDS = 'label', 'description', 'placeholder', 'lang'
 BOOL_FIELDS = (
-    'selected', 'expanded', 'pressed', 'busy', 'disabled', 'hidden', 'required', 'invalid',
+    'selected', 'expanded', 'pressed', 'busy', 'disabled', 'required', 'invalid',
     'multiline', 'multiselectable', 'readonly',
 )  # fmt: skip
 NUMBER_FIELDS = 'num', 'min', 'max', 'step'
@@ -352,12 +352,12 @@ def places_in_table(nodes: dict[int, Node], table_id: int) -> dict[int, tuple[in
     ans: dict[int, tuple[int, int]] = {}
     next_row = 0
 
-    def shown(node: Node) -> list[Node]:
-        return [child for x in node['children'] if not (child := nodes[x]).get('hidden')]
+    def children_of(node: Node) -> list[Node]:
+        return [nodes[x] for x in node['children']]
 
     def cells_in(node: Node) -> list[Node]:
         found = []
-        for child in shown(node):
+        for child in children_of(node):
             if child['role'] in CELL_ROLES:
                 found.append(child)
             elif child['role'] in ('group', 'generic'):
@@ -367,7 +367,7 @@ def places_in_table(nodes: dict[int, Node], table_id: int) -> dict[int, tuple[in
     def add_rows(node: Node) -> None:
         # What is inside a cell, such as another table, is not part of this one
         nonlocal next_row
-        for child in shown(node):
+        for child in children_of(node):
             if child['role'] == 'row':
                 cells = cells_in(child)
                 row = next((x['row'] for x in (child, *cells) if 'row' in x), next_row)

@@ -212,14 +212,13 @@ class TestSemanticTree(BaseTest):
             self.ae(places, {11: (1, 0, 0), 12: (1, 0, 1), 21: (1, 1, 0), 22: (1, 1, 1), 31: (1, 2, 0), 32: (1, 2, 1)})
             self.ae(t, {'1': {'cells': [11, 12, 21, 22, 31, 32], 'column_headers': {'0': [11], '1': [12]}, 'row_headers': {'1': [21], '2': [31]}}})
 
-        # a long table that has scrolled, two rows of headers in a group, one of them hidden, and a table in a cell
+        # a long table that has scrolled, two rows of headers in a group, and a table in a cell
         nodes = (
             node(2, 'rowgroup', children=[10, 20]),
             node(10, 'row', children=[11, 12]),
             node(11, 'columnheader'),
             node(12, 'columnheader'),
-            node(20, 'row', children=[21, 22]),
-            node(21, 'columnheader', hidden=True),
+            node(20, 'row', children=[22]),
             node(22, 'columnheader', col=1),
             node(30, 'row', children=[31, 32], row=900),
             node(31, 'cell'),
@@ -232,7 +231,6 @@ class TestSemanticTree(BaseTest):
         self.ae(t['1']['column_headers'], {'0': [11], '1': [12, 22]})
         self.ae((places[31], places[32], places[42]), ((1, 900, 0), (1, 900, 1), (40, 0, 0)))
         self.ae(t['40'], {'cells': [42], 'column_headers': {}, 'row_headers': {}})
-        self.assertNotIn(21, places)
         # the header row was not sent
         t, places = tables(node(1, 'table', rows=50001, children=[30]), *nodes)
         self.ae((t['1']['column_headers'], places[32]), ({}, (1, 900, 1)))

@@ -40,7 +40,7 @@ typedef enum { LIVE_OFF, LIVE_POLITE, LIVE_ASSERTIVE } Liveness;
     id_type window_id;
     NSDictionary *data;
     NSMutableDictionary<NSNumber *, SemanticElement *> *elements;
-    NSSet<NSNumber *> *shown; // the nodes that are not hidden, or inside one that is
+    NSSet<NSNumber *> *shown; // all that the root leads to
     // What the user was last told about the nodes they are at
     NSDictionary<NSNumber *, NSDictionary *> *known_texts;
     NSString *last_item; // what the last item that had the focus says
@@ -494,13 +494,6 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
 - (SemanticElement *)focused {
     SemanticElement *e = elements[data[@"focus"]];
     if (!e) return nil;
-    if (![shown containsObject:e->node[@"id"]]) {
-        // A hidden node cannot have the focus, so it goes to the nearest one
-        // around it that is shown
-        SemanticElement *root = [self root];
-        while (e && ![shown containsObject:e->node[@"id"]]) e = e == root ? nil : elements[@(e->parent_id)];
-        return e;
-    }
     // A list that keeps the focus itself says which item is current. With a
     // text field it is the field that the user is typing in.
     if (!is_text_field(e->node) && e->node[@"active"] && [shown containsObject:e->node[@"active"]]) {
@@ -521,7 +514,7 @@ rect_for_cells(NSView *view, Window *w, OSWindow *osw, double col, double row, d
     NSMutableArray *ans = [NSMutableArray array];
     for (NSNumber *child in node[@"children"]) {
         SemanticElement *e = elements[child];
-        if (e && !flag(e->node, @"hidden")) [ans addObject:e];
+        if (e) [ans addObject:e];
     }
     return ans;
 }
@@ -1115,7 +1108,7 @@ selection_changed(
         NSNumber *key = [[visit.lastObject retain] autorelease];
         [visit removeLastObject];
         NSDictionary *node = nodes[key];
-        if (!node || flag(node, @"hidden")) continue;
+        if (!node) continue;
         [now_shown addObject:key];
         if (node[@"children"]) [visit addObjectsFromArray:node[@"children"]];
     }
