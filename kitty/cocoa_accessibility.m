@@ -255,6 +255,22 @@ joined(NSArray<NSString *> *parts) {
     return [ans.array componentsJoinedByString:@", "];
 }
 
+// Whether it is a splitter or a scroll bar with a number. VoiceOver says neither the
+// name nor the number of the platform's own splitters, and not the number of its
+// scroll bars. It does for a slider, which these are but for what they are called.
+static bool
+is_settable(NSDictionary *node) {
+    return (role_is(node, @"separator") || role_is(node, @"scrollbar")) && node[@"num"];
+}
+
+// Which way it goes. Cells are about twice as tall as they are wide.
+static NSAccessibilityOrientation
+orientation(NSDictionary *node) {
+    NSArray<NSNumber *> *b = node[@"bounds"];
+    if (!b || !(role_is(node, @"separator") || role_is(node, @"scrollbar") || role_is(node, @"slider"))) return NSAccessibilityOrientationUnknown;
+    return b[3].doubleValue * 2 > b[2].doubleValue ? NSAccessibilityOrientationVertical : NSAccessibilityOrientationHorizontal;
+}
+
 // The role and subrole on this platform. Those without a constant are the
 // ones that WebKit and Chromium use, which VoiceOver knows.
 static NSArray<NSString *> *
@@ -314,6 +330,7 @@ platform_role(NSDictionary *node) {
             @"tooltip" : @[ NSAccessibilityGroupRole, @"AXUserInterfaceTooltip" ],
         } retain];
     }
+    if (is_settable(node)) return map[@"slider"];
     if (is_text_field(node)) {
         if (flag(node, @"protected")) return @[ NSAccessibilityTextFieldRole, NSAccessibilitySecureTextFieldSubrole ];
         if (role_is(node, @"combobox")) return @[ NSAccessibilityComboBoxRole ];
@@ -1337,6 +1354,13 @@ selection_changed(
         }
         if (!same(before[@"children"], now[@"children"])) layout_changed = true;
         if (!same(platform_value(before), platform_value(now))) NSAccessibilityPostNotification(e, NSAccessibilityValueChangedNotification);
+        // So that VoiceOver's cursor goes along. Only for the element that it is likely
+        // to be on, because everything moves when a program scrolls.
+        NSArray<NSNumber *> *old_bounds = before[@"bounds"], *bounds = now[@"bounds"];
+        if (e == focus && e == old_focus && old_bounds && bounds && ![old_bounds isEqual:bounds]) {
+            NSAccessibilityPostNotification(e, NSAccessibilityMovedNotification);
+            if (!same(old_bounds[2], bounds[2]) || !same(old_bounds[3], bounds[3])) NSAccessibilityPostNotification(e, NSAccessibilityResizedNotification);
+        }
         // What is in a field was rejected, or isn't any more, and something started or
         // stopped loading: kAXInvalidStatusChangedNotification and
         // kAXElementBusyChangedNotification, which browsers post
@@ -1462,6 +1486,7 @@ selection_changed(
     // The platform only knows a window by this name, and calls this a group
     if (is_dialog(node)) return NSAccessibilityRoleDescription(NSAccessibilityWindowRole, NSAccessibilityDialogSubrole);
     if (is_editable_combobox(node)) return NSAccessibilityRoleDescription(NSAccessibilityComboBoxRole, nil);
+    if (is_settable(node)) return NSAccessibilityRoleDescription(role_is(node, @"scrollbar") ? NSAccessibilityScrollBarRole : NSAccessibilitySplitterRole, nil);
     return NSAccessibilityRoleDescription([self accessibilityRole], [self accessibilitySubrole]);
 }
 
@@ -1663,6 +1688,10 @@ selection_changed(
     return node[@"max"];
 }
 
+- (NSAccessibilityOrientation)accessibilityOrientation {
+    return orientation(node);
+}
+
 // How a number should be read out, such as "3 of 10 files". Without this,
 // VoiceOver turns a number with a minimum and a maximum into a percentage: 7 out
 // of 0 to 23 is "30.4 %". That is right for progress, but whoever sets a number
@@ -1671,7 +1700,7 @@ selection_changed(
     NSNumber *num = node[@"num"];
     if (!num) return nil;
     if (node[@"value"]) return node[@"value"];
-    return role_is(node, @"spinbutton") || role_is(node, @"slider") ? plain_number(num) : nil;
+    return role_is(node, @"spinbutton") || role_is(node, @"slider") || is_settable(node) ? plain_number(num) : nil;
 }
 // }}}
 
@@ -2011,6 +2040,7 @@ selection_changed(
     if (S(accessibilityPerformConfirm) || S(accessibilityPerformDelete) || S(accessibilityPerformRaise) || S(accessibilityPerformShowAlternateUI) ||
         S(accessibilityPerformShowDefaultUI) || S(setAccessibilitySelected:))
         return NO;
+    if (S(accessibilityOrientation)) return orientation(node) != NSAccessibilityOrientationUnknown;
     if (S(setAccessibilityValue:)) return [self accepts:@"set_value"];
     if (S(setAccessibilitySelectedTextRange:)) return [self accepts:@"set_selection"];
     if (S(setAccessibilityExpanded:) || S(setAccessibilityDisclosed:)) return [self accepts:@"expand"] || [self accepts:@"collapse"];
