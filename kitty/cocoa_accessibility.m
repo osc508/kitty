@@ -301,11 +301,30 @@ reads_value(NSDictionary *node) {
     return !node[@"checked"] && (role_is(node, @"text") || role_is(node, @"option") || liveness(node) != LIVE_OFF);
 }
 
+static NSString *platform_text(NSDictionary *node);
+
+// A name with what a piece of code, a note, a log or a timer says after it. They are
+// groups on this platform, and VoiceOver reads the name of a group rather than its text.
+// With a caret, it reads the line that the caret is on.
 static NSString *
-platform_label(NSDictionary *node) {
+with_text(NSDictionary *node, NSString *name) {
+    if (![@[ @"code", @"note", @"log", @"timer" ] containsObject:node[@"role"]] || node[@"sel"] || reads_value(node)) return name;
+    NSString *text = platform_text(node);
+    if (!text.length) return name;
+    return !name.length || [name isEqualToString:text] ? text : [NSString stringWithFormat:@"%@, %@", name, text];
+}
+
+// The label without the text that may come after it
+static NSString *
+own_label(NSDictionary *node) {
     if ([node[@"role"] hasPrefix:@"menuitem"] && node[@"label"] && node[@"description"])
         return [NSString stringWithFormat:@"%@, %@", node[@"label"], node[@"description"]];
     return !node[@"value"] && reads_value(node) ? nil : (NSString *)node[@"label"];
+}
+
+static NSString *
+platform_label(NSDictionary *node) {
+    return with_text(node, own_label(node));
 }
 
 // The character that a menu shows beside an item that can be checked, which is
@@ -1126,7 +1145,8 @@ selection_changed(
             continue;
         }
         if (!same(before[@"children"], now[@"children"])) layout_changed = true;
-        if (!same(platform_label(before), platform_label(now))) NSAccessibilityPostNotification(e, NSAccessibilityTitleChangedNotification);
+        // A clock that ticks or a log that grows has another value, not another title.
+        if (!same(own_label(before), own_label(now))) NSAccessibilityPostNotification(e, NSAccessibilityTitleChangedNotification);
         if (!same(platform_value(before), platform_value(now))) NSAccessibilityPostNotification(e, NSAccessibilityValueChangedNotification);
         // What is in a field was rejected, or isn't any more, and something started or
         // stopped loading: kAXInvalidStatusChangedNotification and
