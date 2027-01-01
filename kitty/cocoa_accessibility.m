@@ -15,6 +15,7 @@
 #include "screen.h"
 #include "cocoa_window.h"
 #include <Accessibility/Accessibility.h>
+#include <Carbon/Carbon.h>
 #include <Cocoa/Cocoa.h>
 
 @class SemanticTree;
@@ -79,6 +80,12 @@ typedef enum { LIVE_OFF, LIVE_POLITE, LIVE_ASSERTIVE } Liveness;
     // When something was last announced, or VoiceOver was given something to say
     // about the state of the focused element
     CFTimeInterval spoke_at;
+    // The text with the focus as VoiceOver was last told about it, if its caret
+    // has moved on since
+    SemanticElement *told_element;
+    NSDictionary *told_node;
+    CFTimeInterval caret_moved_at;
+    unsigned caret_moves; // how often the caret has moved or the text has changed, only the latest counts
 }
 - (NSString *)newHeadersOf:(NSDictionary *)node;
 @end
@@ -93,6 +100,10 @@ static const CFTimeInterval time_per_character = 0.05;
 static const CFTimeInterval begin_time = 0.15;
 // The least time between two new names after a key press
 static const CFTimeInterval gap_after_key = 0.5;
+// Moves of the caret that come closer together than this are one, and it is told
+// once the caret has rested. Otherwise VoiceOver gets a line for each repeat of a
+// key that is held down, and can't say any of them.
+static const CFTimeInterval quick_move = 0.25, caret_rest = 0.15;
 // How many announcements of live regions there can be in a second, the rest are put together
 static const NSUInteger max_live_per_second = 4;
 
@@ -102,11 +113,18 @@ static NSMutableDictionary<NSNumber *, SemanticTree *> *trees = nil;
 static NSMutableDictionary<NSNumber *, id> *reported_focus = nil;
 static NSMutableDictionary<NSNumber *, NSArray *> *reported_roots = nil;
 static bool was_queried = false, layout_check_pending = false;
+// What VoiceOver makes of the last key that was pressed in kitty
+static enum { KEY_OTHER, KEY_MOVES, KEY_EDITS } last_key = KEY_OTHER;
 
 // Reading nodes {{{
 static bool
 flag(NSDictionary *node, NSString *key) {
     return [node[key] boolValue];
+}
+
+static bool
+same(id a, id b) {
+    return a == b || [a isEqual:b];
 }
 
 static bool
@@ -487,6 +505,116 @@ line_at(NSUInteger offset, NSString *text) {
 }
 // }}}
 
+// How the caret got from one place in a text to another. VoiceOver can only guess
+// that from the offsets, and guesses wrong when it is further than a line {{{
+typedef struct {
+    bool found; // false if the text was edited
+    NSInteger lines; // how many lines down, or up if it is negative
+    NSInteger characters; // how many characters forward in the same line, or back if it is negative
+    // Whether the program sent another part of a longer text, such as the lines
+    // that are visible now. Nobody edited anything then.
+    bool is_other_part;
+} CaretMove;
+
+static bool
+is_blank(NSString *text) {
+    return [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length == 0;
+}
+
+static NSArray<NSString *> *
+parts_of(NSString *text) {
+    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
+    return lines.lastObject.length ? lines : [lines subarrayWithRange:NSMakeRange(0, lines.count - 1)];
+}
+
+// How many lines of the first part are above the second, or 0 if the second does
+// not start with the lines that the first ends with
+static NSInteger
+lines_before_overlap(NSArray<NSString *> *first, NSArray<NSString *> *second) {
+    for (NSUInteger skip = 1; skip < first.count; skip++) {
+        const NSUInteger common = first.count - skip;
+        if (common >= second.count) continue;
+        bool filled = false, equal = true;
+        for (NSUInteger i = 0; i < common && equal; i++) {
+            equal = [first[skip + i] isEqualToString:second[i]];
+            if (!is_blank(second[i])) filled = true;
+        }
+        if (equal && filled) return skip;
+    }
+    return 0;
+}
+
+// How many lines further down the lines of one part are in another, or 0 if they
+// are not parts of the same text. A part that only grew or shrank was edited.
+static NSInteger
+lines_scrolled(NSString *before, NSString *after) {
+    NSArray<NSString *> *old = parts_of(before), *now = parts_of(after);
+    NSInteger ans = lines_before_overlap(old, now);
+    if (ans) return -ans;
+    if ((ans = lines_before_overlap(now, old))) return ans;
+    // Far enough away to have no line in common, so there is no telling which way.
+    // In a short text, it is more likely that all of it was replaced.
+    if (MIN(old.count, now.count) <= 3 || [[NSSet setWithArray:old] intersectsSet:[NSSet setWithArray:now]]) return 0;
+    return -(NSInteger)old.count;
+}
+
+static bool
+has_selection(NSDictionary *node) {
+    NSDictionary *sel = node[@"sel"];
+    return sel && ![sel[@"anchor"] isEqual:sel[@"focus"]];
+}
+
+// The line that the caret is on, without its end
+static NSString *
+caret_line(NSDictionary *node) {
+    NSString *text = platform_text(node);
+    if (!text) return @"";
+    const NSUInteger caret = utf16_offset([node[@"sel"][@"focus"] unsignedIntegerValue], text);
+    NSString *line = [text substringWithRange:lines_in(text)[line_at(caret, text)].rangeValue];
+    return [line stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet];
+}
+
+static CaretMove
+find_caret_move(NSDictionary *before, NSDictionary *now) {
+    CaretMove ans = {0};
+    if (!has_caret(now) || flag(now, @"protected") || !before[@"sel"] || !now[@"sel"]) return ans;
+    NSString *old_text = platform_text(before), *text = platform_text(now);
+    if (!old_text) old_text = @"";
+    if (!text) text = @"";
+    NSInteger shift = 0;
+    if (![old_text isEqualToString:text]) {
+        if (is_text_field(now) && !flag(now, @"multiline")) return ans;
+        if (!(shift = lines_scrolled(old_text, text))) return ans;
+        ans.is_other_part = true;
+    }
+    ans.found = true;
+    const NSUInteger start = utf16_offset([before[@"sel"][@"focus"] unsignedIntegerValue], old_text);
+    const NSUInteger end = utf16_offset([now[@"sel"][@"focus"] unsignedIntegerValue], text);
+    const NSInteger line = line_at(end, text);
+    ans.lines = line - line_at(start, old_text) - shift;
+    if (ans.lines) return ans;
+    // It is the same line, so count from where it starts, wherever that is now
+    const NSRange whole = lines_in(text)[line].rangeValue;
+    const NSUInteger column = start - lines_in(old_text)[line - shift].rangeValue.location, position = end - whole.location;
+    const NSRange passed = NSMakeRange(whole.location + MIN(column, position), MAX(column, position) - MIN(column, position));
+    if (NSMaxRange(passed) > NSMaxRange(whole)) return ans;
+    for (NSUInteger i = passed.location; i < NSMaxRange(passed); i = NSMaxRange([text rangeOfComposedCharacterSequenceAtIndex:i])) ans.characters++;
+    if (position < column) ans.characters = -ans.characters;
+    return ans;
+}
+
+// What WebKit says about a move, in the values of its AXObjectCacheMac.mm
+static NSDictionary *
+caret_move_info(CaretMove move) {
+    const bool is_back = move.lines < 0 || move.characters < 0;
+    return @{
+        @"AXTextStateChangeType" : @2, // the selection moved
+        @"AXTextSelectionDirection" : is_back ? @3 : @4, // previous or next
+        @"AXTextSelectionGranularity" : move.lines ? @3 : (labs(move.characters) == 1 ? @1 : @2), // line, character or word
+    };
+}
+// }}}
+
 // Where things are {{{
 static NSWindow *
 ns_window_for(OSWindow *osw) {
@@ -571,6 +699,8 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
     [requests release];
     [live_at release];
     [suggestion release];
+    [told_element release];
+    [told_node release];
     [data release];
     [super dealloc];
 }
@@ -728,6 +858,93 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
         NSAccessibilityPriorityKey : @(assertive ? NSAccessibilityPriorityHigh : NSAccessibilityPriorityMedium),
     });
 }
+
+// The caret moving through a text {{{
+// What the user did in the text, if anything. It is not found if the text was
+// edited, or if the user isn't the one who does this.
+- (CaretMove)moveFrom:(NSDictionary *)before to:(NSDictionary *)now {
+    CaretMove ans = {0};
+    if (time_since_key() >= 5) return ans;
+    ans = find_caret_move(before, now);
+    // A new line at the bottom looks like scrolling
+    if (ans.is_other_part && last_key == KEY_EDITS) ans.found = false;
+    return ans;
+}
+
+- (void)setToldElement:(SemanticElement *)e node:(NSDictionary *)node {
+    [e retain];
+    [told_element release];
+    told_element = e;
+    [node retain];
+    [told_node release];
+    told_node = node;
+}
+
+- (void)reportTextOf:(SemanticElement *)e from:(NSDictionary *)before {
+    NSDictionary *now = e->node;
+    if (same(platform_value(before), platform_value(now)) && same(before[@"sel"], now[@"sel"])) return;
+    // Text that only shows an item of a list, say, has no caret
+    if (!has_caret(now) || e != [self focused] || !window_has_keyboard(window_id)) {
+        if (!same(platform_value(before), platform_value(now))) NSAccessibilityPostNotification(e, NSAccessibilityValueChangedNotification);
+        if (has_caret(now) && !same(before[@"sel"], now[@"sel"])) NSAccessibilityPostNotification(e, NSAccessibilitySelectedTextChangedNotification);
+        return;
+    }
+    const unsigned moves = ++caret_moves;
+    NSDictionary *told = [[(told_element == e ? told_node : before) retain] autorelease];
+    const CaretMove step = [self moveFrom:before to:now];
+    if (step.found && !has_selection(now)) {
+        // The text went by under the caret, which is still on its line. The next
+        // move is told from where VoiceOver thinks that it is.
+        if (!step.lines && !step.characters) {
+            [self setToldElement:e node:told];
+            return;
+        }
+        const CFTimeInterval time = time_now();
+        const bool is_quick = time - caret_moved_at < quick_move;
+        caret_moved_at = time;
+        if (is_quick && last_key != KEY_MOVES) {
+            [self setToldElement:e node:told];
+            later(caret_rest, ^{
+                if (trees[@(window_id)] != self || caret_moves != moves || !told_element) return;
+                SemanticElement *element = [[told_element retain] autorelease];
+                NSDictionary *node = [[told_node retain] autorelease];
+                [self setToldElement:nil node:nil];
+                if (element == [self focused] && window_has_keyboard(window_id)) [self tellTextOf:element from:node];
+            });
+            return;
+        }
+    }
+    [self setToldElement:nil node:nil];
+    [self tellTextOf:e from:told];
+}
+
+- (void)tellTextOf:(SemanticElement *)e from:(NSDictionary *)before {
+    NSDictionary *now = e->node;
+    const bool is_changed = !same(platform_value(before), platform_value(now));
+    const CaretMove move = [self moveFrom:before to:now];
+    if (!move.found || (!move.lines && !move.characters) || has_selection(now) || (has_selection(before) && !move.lines)) {
+        if (is_changed) NSAccessibilityPostNotification(e, NSAccessibilityValueChangedNotification);
+        if (!same(before[@"sel"], now[@"sel"])) NSAccessibilityPostNotification(e, NSAccessibilitySelectedTextChangedNotification);
+        return;
+    }
+    NSString *line = caret_line(now);
+    const bool blank = is_blank(line);
+    // VoiceOver only reads the line if an arrow key took the caret to the next one or
+    // the one before, in the same text, and says nothing at all about an empty one.
+    // After a letter it takes the move for typing, and reads the word at the caret.
+    if (!move.is_other_part && labs(move.lines) <= 1 && (!move.lines || (!blank && last_key == KEY_MOVES))) {
+        NSAccessibilityPostNotificationWithUserInfo(e, NSAccessibilitySelectedTextChangedNotification, caret_move_info(move));
+        return;
+    }
+    // It compares the next move with the text and the caret that it was last told
+    // about, so it needs both, although it reads the wrong thing for them. What was
+    // moved to comes last, to cut that off.
+    if (is_changed) NSAccessibilityPostNotification(e, NSAccessibilityValueChangedNotification);
+    NSAccessibilityPostNotification(e, NSAccessibilitySelectedTextChangedNotification);
+    // It makes no sound for a space.
+    [self announce:blank ? state_word(@"blank") : line assertive:true];
+}
+// }}}
 
 // Whether changes in an element are announced anyway
 - (bool)isLive:(SemanticElement *)e {
@@ -1260,11 +1477,6 @@ selected_children(NSDictionary *node, NSDictionary<NSNumber *, NSDictionary *> *
     return ans;
 }
 
-static bool
-same(id a, id b) {
-    return a == b || [a isEqual:b];
-}
-
 // Whether the parts that VoiceOver says by itself when they change are the same
 static bool
 has_same_state(NSDictionary *a, NSDictionary *b) {
@@ -1359,6 +1571,7 @@ selection_changed(
         NSAccessibilityPostNotification(
             e, has_rows(e->node) ? NSAccessibilitySelectedRowsChangedNotification : NSAccessibilitySelectedChildrenChangedNotification);
     };
+    if (told_element != focus || !window_has_keyboard(window_id)) [self setToldElement:nil node:nil];
     for (NSNumber *key in elements) {
         SemanticElement *e = elements[key];
         NSDictionary *before = old_nodes[key], *now = e->node;
@@ -1374,7 +1587,7 @@ selection_changed(
             continue;
         }
         if (!same(before[@"children"], now[@"children"])) layout_changed = true;
-        if (!same(platform_value(before), platform_value(now))) NSAccessibilityPostNotification(e, NSAccessibilityValueChangedNotification);
+        [self reportTextOf:e from:before];
         // So that VoiceOver's cursor goes along. Only for the element that it is likely
         // to be on, because everything moves when a program scrolls.
         NSArray<NSNumber *> *old_bounds = before[@"bounds"], *bounds = now[@"bounds"];
@@ -1387,7 +1600,6 @@ selection_changed(
         // kAXElementBusyChangedNotification, which browsers post
         if (flag(before, @"invalid") != flag(now, @"invalid")) NSAccessibilityPostNotification(e, @"AXInvalidStatusChanged");
         if (flag(before, @"busy") != flag(now, @"busy")) NSAccessibilityPostNotification(e, @"AXElementBusyChanged");
-        if (has_caret(now) && !same(before[@"sel"], now[@"sel"])) NSAccessibilityPostNotification(e, NSAccessibilitySelectedTextChangedNotification);
         if (now[@"expanded"] && !same(before[@"expanded"], now[@"expanded"])) {
             // As in browsers: this one for a button that shows or hides something,
             // and others for rows
@@ -2151,6 +2363,24 @@ wanted_changed(void) {
     if (!global_state.boss) return; // windows ask when they are created
     RAII_PyObject(ret, PyObject_CallMethod(global_state.boss, "set_semantic_trees_wanted", "O", trees_are_wanted() ? Py_True : Py_False));
     if (!ret) PyErr_Print();
+}
+
+// People skim with the arrow keys, and hear the beginning of every line, so moves
+// of the caret that come after one never wait
+void
+cocoa_accessibility_key_pressed(int native_key) {
+    switch (native_key) {
+        case kVK_Home: case kVK_PageUp: case kVK_End: case kVK_PageDown:
+        case kVK_LeftArrow: case kVK_RightArrow: case kVK_DownArrow: case kVK_UpArrow:
+            last_key = KEY_MOVES;
+            break;
+        case kVK_Return: case kVK_Tab: case kVK_Delete: case kVK_ANSI_KeypadEnter: case kVK_ForwardDelete:
+            last_key = KEY_EDITS;
+            break;
+        default:
+            last_key = KEY_OTHER;
+            break;
+    }
 }
 
 void *

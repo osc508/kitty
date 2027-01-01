@@ -649,6 +649,9 @@ key_callback(GLFWwindow *w, GLFWkeyevent *ev) {
 #endif
     bool is_left;
     int key_modifier = key_to_modifier(ev->key, &is_left);
+#ifdef __APPLE__
+    if (key_modifier == -1 && ev->action != GLFW_RELEASE) cocoa_accessibility_key_pressed(ev->native_key);
+#endif
     // remap_modifier is applied to the modifier bits inside glfw, before the
     // platform produces the keysym and text. What is left to do here is a
     // modifier key's own identity, so that a program reading the keyboard
