@@ -68,6 +68,9 @@ typedef enum { LIVE_OFF, LIVE_POLITE, LIVE_ASSERTIVE } Liveness;
     // what is wrong with it, and what the program asked for
     NSArray<NSString *> *opening;
     NSString *problem;
+    // What the focused control says now that VoiceOver does not say by itself. Only the
+    // latest counts, such as the last of the lines that a held key scrolls by.
+    NSString *answer;
     NSArray<NSDictionary *> *requests;
     unsigned plans; // how often it was decided when to say them, only the latest counts
     bool joins_suggestion; // whether they go along with the suggestion that waits for a pause
@@ -80,6 +83,7 @@ typedef enum { LIVE_OFF, LIVE_POLITE, LIVE_ASSERTIVE } Liveness;
     // When something was last announced, or VoiceOver was given something to say
     // about the state of the focused element
     CFTimeInterval spoke_at;
+    CFTimeInterval arrived_at; // when the focus last moved
     // The text with the focus as VoiceOver was last told about it, if its caret
     // has moved on since
     SemanticElement *told_element;
@@ -194,6 +198,22 @@ problem_words(NSDictionary *before, NSDictionary *now) {
     if (flag(now, @"invalid") && !flag(before, @"invalid")) [words addObject:invalid];
     if (flag(now, @"busy") && !flag(before, @"busy")) [words addObject:busy];
     return words.count ? [words componentsJoinedByString:@", "] : nil;
+}
+
+// Whether a row is checked. VoiceOver says it for a checkbox, but does not read the
+// value of a row.
+static NSString *
+checked_word(NSDictionary *node) {
+    id checked = node[@"checked"];
+    if (!checked || !(role_is(node, @"treeitem") || role_is(node, @"row"))) return nil;
+    if ([checked isKindOfClass:[NSString class]]) return word_in(general_words(), @"mixedChecked", @"mixed");
+    return state_word([checked boolValue] ? @"checked" : @"unchecked");
+}
+
+// Whether the parts that VoiceOver says by itself when they change are the same
+static bool
+has_same_state(NSDictionary *a, NSDictionary *b) {
+    return same(a[@"checked"], b[@"checked"]) && same(a[@"pressed"], b[@"pressed"]) && same(a[@"expanded"], b[@"expanded"]) && same(a[@"selected"], b[@"selected"]);
 }
 
 static bool
@@ -696,6 +716,7 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
     [held release];
     [opening release];
     [problem release];
+    [answer release];
     [requests release];
     [live_at release];
     [suggestion release];
@@ -880,13 +901,14 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
     told_node = node;
 }
 
-- (void)reportTextOf:(SemanticElement *)e from:(NSDictionary *)before {
+- (void)reportTextOf:(SemanticElement *)e from:(NSDictionary *)before isLeft:(bool)is_left {
     NSDictionary *now = e->node;
     if (same(platform_value(before), platform_value(now)) && same(before[@"sel"], now[@"sel"])) return;
     // Text that only shows an item of a list, say, has no caret
     if (!has_caret(now) || e != [self focused] || !window_has_keyboard(window_id)) {
         if (!same(platform_value(before), platform_value(now))) NSAccessibilityPostNotification(e, NSAccessibilityValueChangedNotification);
-        if (has_caret(now) && !same(before[@"sel"], now[@"sel"])) NSAccessibilityPostNotification(e, NSAccessibilitySelectedTextChangedNotification);
+        // VoiceOver would read the line of the caret in a field that the user has just left
+        if (has_caret(now) && !is_left && !same(before[@"sel"], now[@"sel"])) NSAccessibilityPostNotification(e, NSAccessibilitySelectedTextChangedNotification);
         return;
     }
     const unsigned moves = ++caret_moves;
@@ -1303,6 +1325,49 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
     requests = announcements;
 }
 
+- (void)setAnswer:(NSString *)text {
+    [text retain];
+    [answer release];
+    answer = text;
+}
+
+// Whether a key was pressed since the focus came here, so that what changes now is
+// likely to come of it
+- (bool)hasAnsweredKey {
+    const CFTimeInterval elapsed = time_since_key();
+    return elapsed < 1 && time_now() - elapsed > arrived_at;
+}
+
+// Whether what waits is the answer to a key. VoiceOver would finish its hint first. It
+// never cuts off what was said since the key.
+- (bool)answerInterrupts {
+    return answer && [self hasAnsweredKey] && time_now() - time_since_key() > spoke_at;
+}
+
+// What a key did to the focused element that VoiceOver does not say, if anything
+- (NSString *)answerOf:(SemanticElement *)focus from:(NSDictionary *)before describedAs:(NSString *)description {
+    NSDictionary *now = focus->node;
+    if (!same(before[@"checked"], now[@"checked"])) {
+        NSString *word = checked_word(now);
+        if (word) return word;
+    }
+    if (![self hasAnsweredKey]) return nil;
+    NSString *value = now[@"value"];
+    const bool has_new_value = !same(before[@"value"], value);
+    // The choice that an arrow key put in a combo box that can be typed in. VoiceOver
+    // takes it for an edit, and only reads the letters that differ from the last one.
+    // An item of its list is read by itself.
+    if (is_editable_combobox(now) && !flag(now, @"protected") && has_new_value && value.length && last_key == KEY_MOVES && ![self activeItemOf:now])
+        return value;
+    // A new description is all that the key did, such as "lines 2 to 9 of 59" after
+    // scrolling. VoiceOver is not told about descriptions, and says whatever else is
+    // new. One that changes by itself, or while the user types, would be a nuisance.
+    if (description.length && !has_caret(now) && !flag(now, @"invalid") && ![self isLive:focus] && has_same_state(before, now) && !has_new_value &&
+        same(before[@"num"], now[@"num"]))
+        return description;
+    return nil;
+}
+
 // Everything that waits and is still true. Each is only said once.
 - (NSArray<NSString *> *)takeNews {
     NSMutableArray<NSString *> *ans = [NSMutableArray arrayWithArray:opening ? opening : @[]], *messages = [NSMutableArray array];
@@ -1315,6 +1380,8 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
         [live_at addObject:@(time_now())];
     }
     for (NSDictionary *request in requests) [messages addObject:request[@"text"]];
+    if (answer) [ans addObject:[[answer retain] autorelease]];
+    [self setAnswer:nil];
     // An alert often says what is wrong as well
     bool is_said = !problem.length;
     for (NSString *message in messages) is_said = is_said || [message rangeOfString:problem].location != NSNotFound;
@@ -1343,6 +1410,7 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
     if (!window_has_keyboard(window_id)) {
         [held removeAllObjects];
         [self setOpening:nil problem:nil requests:nil];
+        [self setAnswer:nil];
         return;
     }
     const CFTimeInterval now = time_now();
@@ -1356,7 +1424,7 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
         quiet_until = MAX(quiet_until, now + begin_time);
         quiet_holds_alerts = true;
     }
-    const bool has_more = requests.count || opening.count || problem;
+    const bool has_more = requests.count || opening.count || problem || answer;
     if (!has_more && (!held.count || !(arrived || is_typing || changed))) {
         // What was planned before still goes
         plans = plan - 1;
@@ -1387,7 +1455,7 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
 }
 
 - (void)sayNews:(bool)cuts_off {
-    const bool assertive = cuts_off && [self isUrgent];
+    const bool assertive = (cuts_off && [self isUrgent]) || [self answerInterrupts];
     [self announce:joined([self takeNews]) assertive:assertive];
 }
 
@@ -1475,12 +1543,6 @@ selected_children(NSDictionary *node, NSDictionary<NSNumber *, NSDictionary *> *
         if (role_is(node, @"tree") && (role_is(child, @"treeitem") || is_row_group(child)) && child[@"children"]) [todo addObjectsFromArray:child[@"children"]];
     }
     return ans;
-}
-
-// Whether the parts that VoiceOver says by itself when they change are the same
-static bool
-has_same_state(NSDictionary *a, NSDictionary *b) {
-    return same(a[@"checked"], b[@"checked"]) && same(a[@"pressed"], b[@"pressed"]) && same(a[@"expanded"], b[@"expanded"]) && same(a[@"selected"], b[@"selected"]);
 }
 
 // Whether a node has another name, which can come from other nodes
@@ -1587,7 +1649,7 @@ selection_changed(
             continue;
         }
         if (!same(before[@"children"], now[@"children"])) layout_changed = true;
-        [self reportTextOf:e from:before];
+        [self reportTextOf:e from:before isLeft:e == old_focus && e != focus];
         // So that VoiceOver's cursor goes along. Only for the element that it is likely
         // to be on, because everything moves when a program scrolls.
         NSArray<NSNumber *> *old_bounds = before[@"bounds"], *bounds = now[@"bounds"];
@@ -1620,13 +1682,16 @@ selection_changed(
 
     const bool has_keyboard_now = window_has_keyboard(window_id);
     if (!is_first && focus != old_focus && has_keyboard_now) focus_moves++;
+    if (focus != old_focus) arrived_at = time_now();
     // What was already there when the program appeared is not news
     const bool changed = !is_first && [self holdChangesFrom:old_live_text];
     NSMutableArray<NSString *> *words = [NSMutableArray arrayWithArray:opening ? opening : @[]];
     NSString *message = problem;
     NSDictionary *before = focus && focus == old_focus ? old_nodes[focus->node[@"id"]] : nil;
     if (before) {
-        if (!has_same_state(before, focus->node)) spoke_at = time_now();
+        // VoiceOver says the other states by itself
+        const bool is_row_checked = checked_word(focus->node) && !same(before[@"checked"], focus->node[@"checked"]);
+        if (!has_same_state(before, focus->node) && !is_row_checked) spoke_at = time_now();
         // VoiceOver says nothing by itself when the focused element becomes invalid or busy
         NSString *opened = opening_word(before, focus->node), *wrong = problem_words(before, focus->node);
         if (opened.length) [words addObject:opened];
@@ -1634,6 +1699,9 @@ selection_changed(
         // What is wrong is in the description. It comes with a new name anyway.
         NSString *description = [self descriptionOf:focus->node];
         if (flag(focus->node, @"invalid") && !same(description, old_description) && same([self nameOf:focus->node], old_name)) message = description;
+        const bool has_new_description = !same(description, old_description) && same([self nameOf:focus->node], old_name);
+        NSString *text = [self answerOf:focus from:before describedAs:has_new_description ? description : nil];
+        if (text) [self setAnswer:text];
     }
     [self setOpening:words problem:message requests:requests ? [requests arrayByAddingObjectsFromArray:announcements] : announcements];
     [self introduceFrom:old_focus hadItem:had_item || suggested dialogs:old_dialogs place:old_place named:old_place_name];
@@ -1837,8 +1905,8 @@ selection_changed(
     NSMutableArray<AXCustomContent *> *ans = [NSMutableArray array];
     if ([self isMenuItem]) return ans;
     NSString *headers = [tree newHeadersOf:node], *description = [tree descriptionOf:node], *place = [self placeInBranch];
-    NSString *states = problem_words(nil, node), *value = value_beside_state(node);
-    for (NSString *text in @[ headers ? headers : @"", states ? states : @"", value ? value : @"", description ? description : @"", place ? place : @"" ]) {
+    NSString *checked = checked_word(node), *states = problem_words(nil, node), *value = value_beside_state(node);
+    for (NSString *text in @[ headers ? headers : @"", checked ? checked : @"", states ? states : @"", value ? value : @"", description ? description : @"", place ? place : @"" ]) {
         if (!text.length) continue;
         AXCustomContent *content = [AXCustomContent customContentWithLabel:@"" value:text];
         content.importance = AXCustomContentImportanceHigh;
