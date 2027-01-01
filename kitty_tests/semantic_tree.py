@@ -289,6 +289,14 @@ class TestSemanticTree(BaseTest):
             self.ae(check(full(node(1, 'button', has_popup=popup))).nodes[1]['has_popup'], popup)
         for popup in (True, False, None, 'true', 'tooltip', ['menu'], {'menu': 1}):
             self.assertNotIn('has_popup', check(full(node(1, 'button', has_popup=popup))).nodes[1])
+        # which way an element goes
+        for role in ('slider', 'tablist', 'toolbar', 'menubar', 'separator', 'scrollbar', 'listbox', 'menu', 'tree', 'radiogroup'):
+            for orientation in ('horizontal', 'vertical'):
+                self.ae(check(full(node(1, role, orientation=orientation))).nodes[1]['orientation'], orientation)
+        for orientation in (True, None, 'undefined', 'Vertical', ['vertical'], {'vertical': 1}):
+            self.assertNotIn('orientation', check(full(node(1, 'slider', orientation=orientation))).nodes[1])
+        for role in ('button', 'group', 'list', 'tab', 'progressbar'):
+            self.assertNotIn('orientation', check(full(node(1, role, orientation='vertical'))).nodes[1])
         # only some elements can be partly checked
         for role in ('radio', 'menuitemradio', 'switch'):
             self.assertIs(check(full(node(1, role, checked='mixed'))).nodes[1]['checked'], False)

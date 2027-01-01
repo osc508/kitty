@@ -265,9 +265,10 @@ is_settable(NSDictionary *node) {
     return (role_is(node, @"separator") || role_is(node, @"scrollbar")) && node[@"num"];
 }
 
-// Which way it goes. Cells are about twice as tall as they are wide.
+// Which way it goes. If the program does not say, the shape does for some. Cells are about twice as tall as they are wide.
 static NSAccessibilityOrientation
 orientation(NSDictionary *node) {
+    if (node[@"orientation"]) return [node[@"orientation"] isEqual:@"vertical"] ? NSAccessibilityOrientationVertical : NSAccessibilityOrientationHorizontal;
     NSArray<NSNumber *> *b = node[@"bounds"];
     if (!b || !(role_is(node, @"separator") || role_is(node, @"scrollbar") || role_is(node, @"slider"))) return NSAccessibilityOrientationUnknown;
     return b[3].doubleValue * 2 > b[2].doubleValue ? NSAccessibilityOrientationVertical : NSAccessibilityOrientationHorizontal;

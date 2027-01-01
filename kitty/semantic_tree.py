@@ -86,6 +86,8 @@ ID_LIST_FIELDS = 'labelled_by', 'described_by', 'controls'
 TABLE_ROLES = frozenset(('table', 'grid'))
 CELL_ROLES = frozenset(('cell', 'gridcell', 'columnheader', 'rowheader'))
 MULTILINE_ROLES = frozenset(('document', 'code', 'log'))
+ORIENTED_ROLES = frozenset((
+    'slider', 'tablist', 'toolbar', 'menubar', 'separator', 'scrollbar', 'listbox', 'menu', 'tree', 'radiogroup'))
 
 key_pat = re.compile(r'[a-z]+')
 value_pat = re.compile(r'[A-Za-z0-9_.,+/=-]*')
@@ -239,6 +241,9 @@ def clean_node(raw: Any) -> Node:
         ans['checked'] = False if checked == 'mixed' and role in ('radio', 'menuitemradio', 'switch') else checked
     if (popup := raw.get('has_popup')) in ('menu', 'listbox', 'tree', 'grid', 'dialog'):
         ans['has_popup'] = popup
+    # on any other role it means nothing
+    if role in ORIENTED_ROLES and (orientation := raw.get('orientation')) in ('horizontal', 'vertical'):
+        ans['orientation'] = orientation
     if isinstance(live, str) and live in ('off', 'polite', 'assertive'):
         ans['live'] = live
     put('active', as_int(renamed('active_descendant', 'active'), 1))
