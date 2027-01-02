@@ -90,9 +90,20 @@ typedef enum { LIVE_OFF, LIVE_POLITE, LIVE_ASSERTIVE } Liveness;
     NSDictionary *told_node;
     CFTimeInterval caret_moved_at;
     unsigned caret_moves; // how often the caret has moved or the text has changed, only the latest counts
+    // The element that VoiceOver's cursor got to last, not retained and nil once it is
+    // gone, whether the program was asked to show it, and when
+    SemanticElement *reached;
+    bool scrolled_to_reached;
+    CFTimeInterval reached_at;
+    NSDictionary<NSNumber *, NSArray<NSNumber *> *> *known_places; // what placesOutOfView found in this tree
 }
 - (NSString *)newHeadersOf:(NSDictionary *)node;
+- (void)cursorReached:(SemanticElement *)e;
+- (void)scrollTo:(SemanticElement *)e;
 @end
+
+// How long a program has to scroll to what VoiceOver's cursor got to
+static const CFTimeInterval scroll_time = 1;
 
 // How long typing has to stop before a suggestion is said, or the echo of the
 // next letter cuts it off
@@ -722,6 +733,7 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
     [suggestion release];
     [told_element release];
     [told_node release];
+    [known_places release];
     [data release];
     [super dealloc];
 }
@@ -759,6 +771,73 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
     return ans;
 }
 
+// Whether a program can scroll to it, but it is not on the screen
+- (bool)isOutOfView:(NSDictionary *)node {
+    return !node[@"bounds"] && [self node:node accepts:@"scroll_into_view"];
+}
+
+- (bool)hasPartsOutOfView:(NSDictionary *)node {
+    for (SemanticElement *child in [self childrenOf:node]) {
+        if ([self isOutOfView:child->node] || [self hasPartsOutOfView:child->node]) return true;
+    }
+    return false;
+}
+
+// Adds what is below a node to the parts, in reading order, and gives those that are
+// out of view a place next to the nearest thing around them that has one
+- (void)findPlacesIn:(NSDictionary *)node area:(NSArray<NSNumber *> *)area parts:(NSMutableArray<NSDictionary *> *)parts places:(NSMutableDictionary *)places {
+    const bool has_own_area = node[@"bounds"] || node == [self root]->node;
+    if (node[@"bounds"]) area = node[@"bounds"];
+    if (![node[@"children"] count] || ([self isOutOfView:node] && ![self hasPartsOutOfView:node])) {
+        [parts addObject:node];
+        return;
+    }
+    const NSInteger start = parts.count;
+    for (SemanticElement *child in [self childrenOf:node]) [self findPlacesIn:child->node area:area parts:parts places:places];
+    const NSInteger end = parts.count, above = area[1].integerValue, below = above + area[3].integerValue - 1;
+    bool (^needs_place)(NSDictionary *) = ^bool(NSDictionary *part) { return [self isOutOfView:part] && !places[part[@"id"]]; };
+    // Above the next one on the screen
+    NSInteger on = -1;
+    for (NSInteger i = end - 1; i >= start; i--) {
+        NSArray<NSNumber *> *b = parts[i][@"bounds"];
+        if (b) on = i;
+        else if (on > -1 && needs_place(parts[i])) {
+            b = parts[on][@"bounds"];
+            places[parts[i][@"id"]] = @[ b[0], @(above - (on - i)), b[2], @(above) ];
+        }
+    }
+    // The others are below the last one on the screen, or below the area if nothing in it is
+    const bool is_empty = on == -1;
+    if (is_empty && !has_own_area) return;
+    on = start - 1;
+    for (NSInteger i = start; i < end; i++) {
+        NSArray<NSNumber *> *b = parts[i][@"bounds"];
+        if (b) on = i;
+        else if (needs_place(parts[i])) {
+            b = is_empty ? area : parts[on][@"bounds"];
+            places[parts[i][@"id"]] = @[ b[0], @(below + (i - on)), b[2], @(below) ];
+        }
+    }
+}
+
+// Where the parts are that a program can scroll to but that are not on the screen, as it
+// can not say that itself. Each gets a row of its own above or below the view, in the
+// order of the tree, as if the view went on. VoiceOver goes up and down by where things
+// are, and would take them for something on the screen if they had the place of what is
+// around them. These are the column, the row, the number of columns, and the row at the
+// edge of the view that the part comes in at.
+- (NSDictionary<NSNumber *, NSArray<NSNumber *> *> *)placesOutOfView {
+    if (known_places) return known_places;
+    NSMutableDictionary *places = [NSMutableDictionary dictionary];
+    Window *w = window_for_window_id(window_id);
+    SemanticElement *root = [self root];
+    if (!root || !w || !w->render_data.screen) return places;
+    Screen *screen = w->render_data.screen;
+    [self findPlacesIn:root->node area:@[ @0, @0, @(screen->columns), @(screen->lines) ] parts:[NSMutableArray array] places:places];
+    known_places = [places copy];
+    return known_places;
+}
+
 - (NSRect)localFrameOf:(NSDictionary *)node {
     OSWindow *osw = os_window_for_kitty_window(window_id);
     Window *w = window_for_window_id(window_id);
@@ -766,23 +845,37 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
     if (!osw || !w || !view || !w->render_data.screen || !osw->fonts_data) return NSZeroRect;
     Screen *screen = w->render_data.screen;
     const NSRect all = rect_for_cells(view, w, osw, 0, 0, screen->columns, screen->lines);
+    double top = screen->scrolled_by;
+    NSDictionary *region = data[@"region"];
+    if (region[@"cursor"]) top += (double)screen->cursor->y - [region[@"cursor"] doubleValue];
     NSArray<NSNumber *> *b = node[@"bounds"];
     if (b) {
-        double top = screen->scrolled_by;
-        NSDictionary *region = data[@"region"];
-        if (region[@"cursor"]) top += (double)screen->cursor->y - [region[@"cursor"] doubleValue];
         return NSIntersectionRect(rect_for_cells(view, w, osw, b[0].doubleValue, top + b[1].doubleValue, b[2].doubleValue, b[3].doubleValue), all);
+    }
+    NSDictionary<NSNumber *, NSArray<NSNumber *> *> *places = [self placesOutOfView];
+    NSArray<NSNumber *> *place = places[node[@"id"]];
+    // This is not cut off at the edge of the window, where nothing would be left of it
+    if (place) {
+        // VoiceOver draws its outline as soon as its cursor gets there, before the program
+        // has scrolled, so this is already where the program is about to put it
+        const bool is_coming = scrolled_to_reached && reached && reached->node == node && time_now() - reached_at < scroll_time;
+        return rect_for_cells(view, w, osw, place[0].doubleValue, top + place[is_coming ? 3 : 1].doubleValue, place[2].doubleValue, 1);
     }
     NSRect ans = NSZeroRect;
     for (SemanticElement *child in [self childrenOf:node]) {
         if (child->node[@"bounds"]) ans = NSUnionRect(ans, [self localFrameOf:child->node]);
     }
     if (!NSIsEmptyRect(ans)) return ans;
+    // Something that is out of view as a whole is where its contents are
+    for (SemanticElement *child in [self childrenOf:node]) {
+        if (places[child->node[@"id"]] || [self hasPartsOutOfView:child->node]) ans = NSUnionRect(ans, [self localFrameOf:child->node]);
+    }
+    if (!NSIsEmptyRect(ans)) return ans;
     // Nothing in it says where it is, but what's around it may, such as the row of a table's cell
     SemanticElement *root = [self root];
     for (SemanticElement *e = elements[node[@"id"]]; e && e != root;) {
         e = elements[@(e->parent_id)];
-        if (e && e->node[@"bounds"]) return [self localFrameOf:e->node];
+        if (e && (e->node[@"bounds"] || places[e->node[@"id"]])) return [self localFrameOf:e->node];
     }
     return all;
 }
@@ -837,6 +930,23 @@ later(CFTimeInterval seconds, dispatch_block_t block) {
         return false;
     }
     return ret == Py_True;
+}
+
+// VoiceOver's cursor got to an element, which may be out of view in something that
+// scrolls. The program is asked once to show it: scrolling sends a new tree, and VoiceOver
+// may then set the focus on the same element again. Nor does a program that scrolls on by
+// itself, or a user who does, get pulled back.
+- (void)cursorReached:(SemanticElement *)e {
+    if (e != reached) [self scrollTo:e];
+}
+
+// VoiceOver also asks for this as its cursor gets to an element, right before or after it
+// sets the focus there. That is one landing, so the program is only asked once.
+- (void)scrollTo:(SemanticElement *)e {
+    if (e == reached && scrolled_to_reached && time_now() - reached_at < scroll_time) return;
+    reached = e;
+    scrolled_to_reached = [self node:e->node accepts:@"scroll_into_view"] && [self perform:@"scroll_into_view" with:nil on:e->node];
+    reached_at = time_now();
 }
 
 // Updates {{{
@@ -1586,6 +1696,8 @@ selection_changed(
     [new_data retain];
     [data release];
     data = new_data;
+    [known_places release];
+    known_places = nil;
     [elements removeAllObjects];
     for (NSDictionary *node in data[@"nodes"]) {
         NSNumber *key = node[@"id"];
@@ -1622,8 +1734,13 @@ selection_changed(
         if (elements[key] == e) continue;
         NSAccessibilityPostNotification(e, NSAccessibilityUIElementDestroyedNotification);
         e->tree = nil;
+        if (e == reached) {
+            reached = nil;
+            scrolled_to_reached = false;
+        }
         layout_changed = true;
     }
+    SemanticElement *scrolled_in = nil;
     SemanticElement *focus = [self focused], *item = focus ? [self activeItemOf:focus->node] : nil;
     SemanticElement *suggested = [self followTypingFrom:old_focus item:old_item nodes:old_nodes] ? item : nil;
     [self updateNewHeaders];
@@ -1656,6 +1773,11 @@ selection_changed(
         if (e == focus && e == old_focus && old_bounds && bounds && ![old_bounds isEqual:bounds]) {
             NSAccessibilityPostNotification(e, NSAccessibilityMovedNotification);
             if (!same(old_bounds[2], bounds[2]) || !same(old_bounds[3], bounds[3])) NSAccessibilityPostNotification(e, NSAccessibilityResizedNotification);
+        } else if (e == reached && scrolled_to_reached && !same(old_bounds, bounds)) {
+            // It may not have had a place before
+            NSAccessibilityPostNotification(e, NSAccessibilityMovedNotification);
+            NSAccessibilityPostNotification(e, NSAccessibilityResizedNotification);
+            scrolled_in = e;
         }
         // What is in a field was rejected, or isn't any more, and something started or
         // stopped loading: kAXInvalidStatusChangedNotification and
@@ -1710,7 +1832,11 @@ selection_changed(
     // What a live region says is announced anyway
     const bool has_new_item = item && item != old_item && ![self isLive:item];
     [self planNews:changed arrived:focus && focus != old_focus && has_keyboard_now waitsForItem:ticked || has_new_item];
-    return layout_changed;
+    // VoiceOver looks again at where things are, and so where its outline goes
+    NSView *view = scrolled_in ? view_for(window_id) : nil;
+    if (!view) return layout_changed;
+    NSAccessibilityPostNotificationWithUserInfo(view, NSAccessibilityLayoutChangedNotification, @{NSAccessibilityUIElementsKey : @[ scrolled_in ]});
+    return false;
 }
 // }}}
 
@@ -2056,9 +2182,11 @@ selection_changed(
 }
 
 // VoiceOver does this as its cursor moves, which must not change anything in
-// the program or which kitty window is active
+// the program or which kitty window is active. What the user is reading should be on
+// the screen, though.
 - (void)setAccessibilityFocused:(BOOL)focused {
     if (!focused || !tree) return;
+    [tree cursorReached:self];
     NSView *view = view_for(tree->window_id);
     if (view.window.firstResponder != view) [view.window makeFirstResponder:view];
 }
@@ -2294,6 +2422,28 @@ selection_changed(
 
 - (BOOL)accessibilityPerformCancel {
     return [self perform:@"dismiss" with:nil];
+}
+
+// Browsers offer AXScrollToVisible on everything that can be scrolled to. AppKit only
+// knows it by the old way to list actions, which NSAccessibilityElement does not have. An
+// element that has that loses all its other actions, so it is only for those without any,
+// such as text. VoiceOver's cursor scrolls to the others too.
+- (BOOL)respondsToSelector:(SEL)s {
+    if (s == @selector(accessibilityActionNames) || s == @selector(accessibilityPerformAction:) || s == @selector(accessibilityActionDescription:))
+        return [self accepts:@"scroll_into_view"] && [node[@"actions"] count] == 1 && ![node[@"custom_actions"] count];
+    return [super respondsToSelector:s];
+}
+
+- (NSArray<NSAccessibilityActionName> *)accessibilityActionNames {
+    return @[ @"AXScrollToVisible" ];
+}
+
+- (NSString *)accessibilityActionDescription:(NSAccessibilityActionName)action {
+    return @"scroll to visible";
+}
+
+- (void)accessibilityPerformAction:(NSAccessibilityActionName)action {
+    if ([action isEqualToString:@"AXScrollToVisible"]) [tree scrollTo:self];
 }
 
 - (NSArray<NSAccessibilityCustomAction *> *)accessibilityCustomActions {
